@@ -1,0 +1,21 @@
+# pyworker/vendor 依赖清单（与 vendor/ 内实际内容一致）
+# 平台：manylinux x86_64，Python 3.12（与 manifest 的 install_dep_apps=python312 对应）
+# 以下包均为官方 PyPI 发布，未做任何修改；vendor 是对应轮子的解包结果，
+# 仅裁剪了非运行时内容（onnxruntime 的 backend/quantization/datasets 子包、
+# 各包的命令行脚本与 man 页）。
+#
+# 重建 vendor：运行同目录 setup_vendor.sh（安装官方轮子 + 裁剪非运行时内容），
+# 其内部即按以下方式安装：
+#   python3 -m pip install --target app/pyworker/vendor \
+#       --only-binary=:all: --platform manylinux2014_x86_64 \
+#       --python-version 3.12 --implementation cp -r requirements.txt
+
+# --- 运行依赖 ---
+numpy==2.5.5
+onnxruntime==1.32.0
+mutagen==1.48.1
+
+# --- 传递依赖（onnxruntime 引入）---
+flatbuffers==25.12.19
+protobuf==7.36.2
+packaging==26.4
