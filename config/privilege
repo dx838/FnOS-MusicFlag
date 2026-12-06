@@ -1,0 +1,11 @@
+{
+    "defaults":
+    {
+        "run-as": "package"
+    },
+    "username": "MusicFlag",
+    "groupname": "MusicFlag",
+    "join-groups": [
+        "TrimApiUsers"
+    ]
+}

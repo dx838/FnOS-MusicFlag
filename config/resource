@@ -1,0 +1,16 @@
+{
+  "api-scope": [
+    "trim.file.userAccess",
+    "trim.file.path"
+  ],
+  "data-share": {
+    "shares": [
+      {
+        "name": "MusicFlag"
+      },
+      {
+        "name": "MusicFlag/data"
+      }
+    ]
+  }
+}

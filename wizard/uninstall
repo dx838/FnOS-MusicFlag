@@ -1,0 +1,31 @@
+[
+    {
+        "stepTitle": "卸载选项",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "<div style=\"background:#f6ffed;border:1px solid #b7eb8f;border-radius:8px;padding:14px;margin:8px 0;\"><div style=\"font-size:15px;font-weight:bold;color:#389e0d;margin-bottom:6px;\">推荐保留数据</div><div style=\"font-size:13px;color:#666;line-height:1.7;\">保留之后，重新安装或升级版本都不需要重新扫描识别、设置也还在。</div></div>"
+            },
+            {
+                "type": "radio",
+                "field": "wizard_data_action",
+                "label": "应用的分类数据与设置",
+                "initValue": "keep",
+                "options": [
+                    {
+                        "label": "保留（推荐）",
+                        "value": "keep"
+                    },
+                    {
+                        "label": "全部删除",
+                        "value": "delete"
+                    }
+                ]
+            },
+            {
+                "type": "tips",
+                "helpText": "<div style=\"background:#fff8e6;border:1px solid #ffe58f;border-radius:8px;padding:14px;margin:8px 0;\"><div style=\"font-size:13px;color:#666;line-height:1.7;\"><strong>「分类数据与设置」指的是：</strong>识别结果库（app.db）、扫描任务记录、应用设置（音乐目录、静默时段、回写开关等）。<br><strong>音乐文件本身不受影响</strong> —— 已写入音频文件的 MC 标签不会因卸载被删除或回滚。</div></div>"
+            }
+        ]
+    }
+]

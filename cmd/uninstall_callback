@@ -1,0 +1,39 @@
+#!/bin/bash
+
+### 卸载回调：默认保留用户数据；仅当用户在卸载向导中明确选择「全部删除」时才清理。
+### 向导选项通过同名环境变量传入（见 wizard/uninstall 里的 wizard_data_action）。
+### 注意：fnOS 通过应用市场覆盖安装升级时也会先走一遍卸载流程，
+### 所以默认行为必须是「什么都不删」，否则每次升级都等于重装。
+
+LOG="${TRIM_TEMP_LOGFILE:-/dev/null}"
+
+log() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') $1"
+    if [ "$LOG" != "/dev/null" ]; then
+        echo "$1" >> "$LOG" 2>/dev/null
+    fi
+}
+
+ACTION="${wizard_data_action:-keep}"
+log "MusicFlag 卸载清理（数据策略: ${ACTION}）"
+
+if [ "$ACTION" != "delete" ]; then
+    log "已保留分类数据与设置（${TRIM_PKGVAR}），重新安装后可直接使用"
+    exit 0
+fi
+
+# 只认「…/@appdata/MusicFlag」形态的数据目录；变量为空或异常时宁可不删
+case "${TRIM_PKGVAR}" in
+    */@appdata/MusicFlag)
+        if [ -d "${TRIM_PKGVAR}" ]; then
+            rm -rf "${TRIM_PKGVAR}" 2>/dev/null && log "已删除应用数据目录: ${TRIM_PKGVAR}" || log "删除失败（可能没有权限）"
+        else
+            log "数据目录不存在，跳过"
+        fi
+        ;;
+    *)
+        log "数据目录看起来不正常（'${TRIM_PKGVAR}'），为安全起见不做删除"
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,24 @@
+[
+    {
+        "stepTitle": "应用配置",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "欢迎安装音乐智能分类（MusicFlag）！装好后从 fnOS 桌面图标打开即可。"
+            }
+        ]
+    },
+    {
+        "stepTitle": "使用说明",
+        "items": [
+            {
+                "type": "tips",
+                "helpText": "<div style=\"background:#fff1f0;border:1px solid #ffa39e;border-radius:8px;padding:16px;margin:8px 0;\"><div style=\"font-size:16px;font-weight:bold;color:#cf1322;margin-bottom:8px;\">第一步：授权音乐文件夹（必须配置）</div><div style=\"font-size:14px;color:#666;line-height:1.7;\">装好后到「应用中心 → 音乐智能分类 → 应用设置 → <strong>可访问文件夹</strong>」，把存放音乐的目录加进来，权限选<strong>读写</strong>（应用需要写入 MC 标签）。未授权的目录应用看不到，也无法扫描。</div></div>"
+            },
+            {
+                "type": "tips",
+                "helpText": "<div style=\"background:#fff8e6;border:1px solid #ffe58f;border-radius:8px;padding:16px;margin:8px 0;\"><div style=\"font-size:16px;font-weight:bold;color:#d48806;margin-bottom:8px;\">第二步：设置音乐目录并扫描</div><div style=\"font-size:14px;color:#666;line-height:1.7;\">打开应用，在「设置」里填音乐目录（多个用 <code>:</code> 分隔，必须是已授权目录），点「开始扫描」。识别完成后可在曲目列表中逐条人工改判，点「保存」写回标签。</div></div>"
+            }
+        ]
+    }
+]
