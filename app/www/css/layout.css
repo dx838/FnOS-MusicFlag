@@ -1,0 +1,92 @@
+/* ===== 主区与页面（§6） ===== */
+main { padding:20px 24px; max-width:1280px; margin:auto; }
+.page.hidden { display:none; }
+.page:not(.hidden) { animation:mf-page .18s ease-out; }
+section.panel { background:var(--surface); border:1px solid var(--border); border-radius:var(--r-card); padding:20px; box-shadow:var(--shadow-card); margin-bottom:16px; }
+.panel-head { display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap; }
+.panel-head h2 { color:var(--text); }
+.p-ic { width:28px; height:28px; border-radius:8px; display:inline-flex; align-items:center; justify-content:center; flex:none; background:var(--surface-2); color:var(--pc, var(--accent)); background:color-mix(in srgb, var(--pc, var(--accent)) 14%, transparent); }
+.p-ic.ic-type { --pc:#E50F62; } :root[data-theme="dark"] .p-ic.ic-type { --pc:#F774A6; }
+.p-ic.ic-orange { --pc:#F78719; }
+.p-ic.ic-violet { --pc:#6D37CA; } :root[data-theme="dark"] .p-ic.ic-violet { --pc:#B58BFF; }
+.p-ic.ic-indigo { --pc:#484BDE; } :root[data-theme="dark"] .p-ic.ic-indigo { --pc:#8E8CFF; }
+.p-ic.ic-neutral { --pc:#626C80; } :root[data-theme="dark"] .p-ic.ic-neutral { --pc:#969FB8; }
+.panel-meta { margin-left:auto; font-size:12px; color:var(--text-3); }
+.panel-title p { margin:2px 0 0; font-size:12px; color:var(--text-3); }
+.sec-no { font-family:var(--font-mono); font-size:12px; font-weight:600; color:var(--text-3); }
+
+/* Hero（仅首页 1 个渐变主元素） */
+.hero {
+  position:relative; display:flex; align-items:center; justify-content:space-between; gap:16px;
+  border-radius:var(--r-hero); padding:20px 24px; margin-bottom:16px;
+  min-height:96px; max-height:120px; background:var(--mf-grad); overflow:hidden; color:#fff;
+}
+.hero::before { content:''; position:absolute; inset:0; background:rgba(11,13,24,.55); }
+.hero::after { content:''; position:absolute; inset:6px; border:1px solid rgba(255,255,255,.28); border-radius:12px; pointer-events:none; }
+.hero > * { position:relative; z-index:1; }
+.hero h2 { font-size:20px; font-weight:700; margin:0; color:#fff; }
+.hero-side { display:flex; flex-direction:column; align-items:flex-end; gap:6px; }
+.hero-time { font-size:12px; color:rgba(255,255,255,.82); font-family:var(--font-mono); font-variant-numeric:tabular-nums; }
+.hero-wave { position:absolute; right:150px; top:50%; transform:translateY(-50%); opacity:.22; z-index:0; }
+
+/* 统计卡（§6.2） */
+.cards { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-bottom:16px; }
+.card {
+  position:relative; display:flex; gap:12px; align-items:flex-start;
+  background:var(--surface); border:1px solid var(--border); border-radius:var(--r-card);
+  padding:16px; box-shadow:var(--shadow-card); overflow:hidden;
+  transition:transform .15s ease, box-shadow .15s ease;
+}
+.card:hover { transform:translateY(-2px); box-shadow:var(--shadow-pop); }
+.card::before { content:''; position:absolute; top:0; left:0; right:0; height:2px; background:var(--card-accent, var(--mf-grad-soft)); }
+.card[data-accent="orange"] { --card-accent:var(--acc-orange); }
+.card[data-accent="warn"] { --card-accent:var(--acc-warn); }
+.card[data-accent="ok"] { --card-accent:var(--acc-ok); }
+.card[data-accent="violet"] { --card-accent:var(--acc-violet); }
+.card[data-accent="indigo"] { --card-accent:var(--acc-indigo); }
+.card[data-accent="danger"] { --card-accent:var(--acc-danger); }
+.c-ic { width:28px; height:28px; border-radius:8px; display:inline-flex; align-items:center; justify-content:center; flex:none; background:var(--surface-2); color:var(--card-accent, var(--accent)); background:color-mix(in srgb, var(--card-accent, var(--accent)) 14%, transparent); }
+.c-label { font-size:12px; color:var(--text-2); }
+.c-body { min-width:0; flex:1; }
+/* v1.80：数字与小注同一基线两端对齐（数字左、小注右），不再另起一行 */
+.c-num { display:flex; align-items:baseline; justify-content:space-between; gap:8px; margin:4px 0 2px; min-width:0; }
+.c-num b { font-size:28px; font-weight:700; font-variant-numeric:tabular-nums; letter-spacing:-.3px; line-height:1.15; white-space:nowrap; }
+.c-num .c-sub { flex:none; white-space:nowrap; }
+.card b.warn { color:var(--warn); } .card b.danger { color:var(--danger); }
+.c-sub { font-size:11px; color:var(--text-3); }
+.card b:empty::after {
+  content:''; display:inline-block; width:64px; height:22px; border-radius:6px;
+  background:linear-gradient(90deg,var(--surface-2) 25%,var(--surface-3) 50%,var(--surface-2) 75%);
+  background-size:200% 100%; animation:mf-shimmer 1.2s linear infinite;
+}
+.skeleton > * { visibility:hidden; }
+.skeleton::after {
+  content:''; position:absolute; inset:0; border-radius:inherit;
+  background:linear-gradient(90deg,var(--surface-2) 25%,var(--surface-3) 50%,var(--surface-2) 75%);
+  background-size:200% 100%; animation:mf-shimmer 1.2s linear infinite;
+}
+.sk { border-radius:8px; background:linear-gradient(90deg,var(--surface-2) 25%,var(--surface-3) 50%,var(--surface-2) 75%); background-size:200% 100%; animation:mf-shimmer 1.2s linear infinite; }
+.sk-row { height:36px; margin:8px 0; }
+
+/* 分类分布（§5.6 / §6.2） */
+.dist-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.dist-card { background:var(--surface-2); border-radius:12px; padding:14px; }
+/* 其它标签卡无数据时整卡隐藏（§5.6 v1.79），网格内其余卡片自动回流 */
+.dist-card[hidden] { display:none; }
+.dist-card[data-dim="type"] { --pc:#E50F62; } :root[data-theme="dark"] .dist-card[data-dim="type"] { --pc:#F774A6; }
+.dist-card[data-dim="instrument"] { --pc:#F78719; }
+.dist-card[data-dim="mood"] { --pc:#6D37CA; } :root[data-theme="dark"] .dist-card[data-dim="mood"] { --pc:#B58BFF; }
+.dist-card[data-dim="language"] { --pc:#4FA8D8; } :root[data-theme="dark"] .dist-card[data-dim="language"] { --pc:#7CC0E8; }
+.dist-card[data-dim="rhythm"] { --pc:#1F9D6B; } :root[data-theme="dark"] .dist-card[data-dim="rhythm"] { --pc:#4ADE9B; }
+.dist-card[data-dim="other"] { --pc:#626C80; } :root[data-theme="dark"] .dist-card[data-dim="other"] { --pc:#969FB8; }
+.dist-head { display:flex; align-items:center; gap:8px; font-size:13px; font-weight:600; margin-bottom:10px; color:var(--text); }
+.dist-head svg { color:var(--pc); }
+.dist-row { display:flex; align-items:center; gap:8px; padding:3px 0; }
+/* name 固定宽度保证各行条形图左端对齐；54px 恰容纳最长 4 字标签，避免标签与条形间距过大 */
+.dist-row .name { width:54px; flex:none; font-size:12.5px; color:var(--text-2); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+/* min-width:0 覆盖通用 .bar 的 min-width:120px（§6.4 任务进度条），否则窄卡片下数值被推出边界 */
+.dist-row .bar { flex:1; min-width:0; height:8px; background:var(--track); border-radius:999px; overflow:hidden; }
+.dist-row .bar i { display:block; height:100%; border-radius:999px; background:var(--pc, var(--accent)); transition:width .3s ease; }
+/* num 固定 88px 左对齐：紧贴条形图右端，消除右侧留白造成的间距感；宽度仍容纳「12,345 · 100%」 */
+.dist-row .num { width:88px; flex:none; text-align:left; font-size:11.5px; color:var(--text-3); font-family:var(--font-mono); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.dist-more { padding-top:4px; font-size:12px; color:var(--text-3); }

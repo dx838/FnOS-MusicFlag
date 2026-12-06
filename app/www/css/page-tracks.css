@@ -1,0 +1,281 @@
+/* 曲目页搜索与分页（§6.3，v1.61 三框结构化搜索） */
+/* 三框高度联动（v1.72）：stretch 使同行各框随最高框等高；按钮保持固定高度垂直居中 */
+.toolbar { display:flex; align-items:stretch; gap:12px; margin-bottom:12px; }
+.toolbar > button { align-self:center; }
+#page-tracks .toolbar { flex-wrap:wrap; }
+/* 删除警示（v1.61 起）上移至面板头：紧凑单行短文案，完整后果见删除确认弹窗 */
+.panel-head .callout-mini { margin:0; padding:2px 8px; font-size:11.5px; border-radius:8px; align-items:center; max-width:420px; }
+.panel-head .callout-mini svg { margin-top:0; flex:none; }
+.search-box { position:relative; display:flex; align-items:stretch; flex:none; width:min(320px, 100%); }
+.search-box svg { position:absolute; left:10px; top:50%; transform:translateY(-50%); color:var(--text-3); pointer-events:none; }
+.search-box input { flex:1; height:auto; min-height:36px; padding-left:32px; padding-right:30px; }
+/* 各框清除按钮（v1.70，替代「清除搜索」）：三框统一的小 × 幽灵按钮，仅框内有内容时显示 */
+.box-clear {
+  flex:none; width:20px; height:20px; padding:0; border-radius:50%;
+  background:transparent; color:var(--text-3); font-size:13px; line-height:16px;
+}
+.box-clear:hover { background:var(--danger-bg); color:var(--danger); }
+/* 关键字框：绝对定位在输入行右端内侧；标签/分类框：流内元素贴最后一行右端（随行数自然靠下） */
+.search-box .box-clear { position:absolute; right:8px; top:50%; transform:translateY(-50%); }
+.chips-box .box-clear { align-self:flex-end; margin:0 1px 1px; }
+/* 标签框 / 分类框：chip 编辑器容器（沿用改判 other-editor 的形态） */
+.chips-box {
+  position:relative; display:flex; flex:1; flex-wrap:wrap; align-items:center; gap:4px;
+  min-width:190px; min-height:36px; padding:4px 6px;
+  border:1px solid var(--border-strong); border-radius:var(--r-input); background:var(--surface);
+  cursor:text;
+}
+#catChipsBox { flex:0 1 280px; min-width:170px; } /* 不弹性伸长：宽度与建议面板一致 */
+.chips-box:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-weak); }
+/* focus 不增高容器（v1.70）：建议面板为绝对定位下拉，展开不推动下方内容 */
+.chips-box.open { align-content:flex-start; }
+.chips-tags { display:contents; }
+/* 内嵌输入无边框透明（v1.66）：与外框浑然一体，消除全局 input 边框带来的双层框观感 */
+.chips-box .chips-input {
+  flex:1; width:auto; min-width:110px; height:26px; padding:0 4px;
+  border:0; background:transparent; box-shadow:none; font-size:12.5px;
+}
+.chips-box .chips-input:hover, .chips-box .chips-input:focus { border:0; box-shadow:none; }
+.chip-tag {
+  display:inline-flex; align-items:center; gap:2px; max-width:100%; padding:0 3px;
+  border:1px solid transparent; border-radius:999px; background:var(--neutral-bg); color:var(--neutral);
+  font-size:11px; line-height:18px; overflow-wrap:anywhere;
+}
+.chip-tag.neg { background:var(--warn-bg); color:var(--warn); border-style:dashed; border-color:var(--warn); }
+.chip-tag.sel { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-weak); }
+.chip-tag.cat { background:var(--neutral-bg); color:var(--neutral); }
+/* 已完成分类 chip 按比较符着色（v1.66）：> 蓝 / < 橙 / = 绿，一眼区分比较方向 */
+.chip-tag.cat.op-gt { background:var(--accent-weak); color:var(--accent); }
+.chip-tag.cat.op-lt { background:var(--warn-bg); color:var(--warn); }
+.chip-tag.cat.op-eq { background:var(--ok-bg); color:var(--ok); }
+.chip-tag.draft { border-style:dashed; color:var(--text-3); background:var(--surface-2); }
+.chip-tag .chip-name { padding:0 1px; }
+button.chip-name { background:none; border:0; font:inherit; color:inherit; cursor:pointer; padding:0 1px; height:auto; min-height:0; gap:0; } /* 重置全局 button 的 36px 高度，chip 上下收窄；标签名/分类名可点击切换 */
+button.chip-name.cat-edit { cursor:pointer; font-variant-numeric:tabular-nums; }
+button.chip-name.cat-edit:hover { text-decoration:underline; }
+.chip-tag .neg-btn {
+  flex:none; min-width:14px; height:14px; padding:0 2px; border-radius:7px;
+  background:transparent; color:inherit; font-size:10px; line-height:12px; border:1px solid currentColor;
+}
+.chip-tag .neg-btn:hover { background:var(--warn-bg); }
+.chip-tag .chip-x {
+  flex:none; width:14px; height:14px; padding:0; border-radius:50%;
+  background:transparent; color:var(--text-3); font-size:11px; line-height:12px;
+}
+.chip-tag .chip-x:hover { background:var(--danger-bg); color:var(--danger); }
+/* 热标签 / 分类建议面板：focus 原地下拉展开 */
+.chip-suggest {
+  position:absolute; left:0; right:0; top:calc(100% + 4px); z-index:800;
+  max-height:260px; overflow:auto; padding:6px;
+  background:var(--surface); border:1px solid var(--border-strong); border-radius:10px;
+  box-shadow:var(--shadow-pop);
+}
+.chip-suggest[hidden] { display:none; }
+.chip-suggest .sg-group { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+.chip-suggest .sg-group + .sg-group { margin-top:6px; }
+.chip-suggest .sg-label { flex:none; min-width:28px; font-size:10px; color:var(--text-3); }
+.chip-suggest .sg-item {
+  display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 7px;
+  border:1px solid var(--border); border-radius:999px; background:var(--surface-2);
+  color:var(--text-2); font-size:11px;
+}
+.chip-suggest .sg-item:hover { border-color:var(--accent); color:var(--accent); background:var(--accent-weak); }
+/* 标签条目不显示计数（v1.66）：文字颜色按曲目占比分级加深，无数据最浅；i 仅分类面板显示当前条件用 */
+.chip-suggest .sg-item i { font-style:normal; font-size:10px; color:var(--text-3); font-variant-numeric:tabular-nums; }
+.chip-suggest .sg-item.sg-l0 { color:var(--text-3); opacity:.7; }
+.chip-suggest .sg-item.sg-l1 { color:color-mix(in srgb, var(--accent) 20%, var(--text-2)); }
+.chip-suggest .sg-item.sg-l2 { color:color-mix(in srgb, var(--accent) 45%, var(--text-2)); }
+.chip-suggest .sg-item.sg-l3 { color:color-mix(in srgb, var(--accent) 70%, var(--text-2)); }
+.chip-suggest .sg-item.sg-l4 { color:var(--accent); }
+.chip-suggest .sg-empty { font-size:11px; color:var(--text-3); padding:2px 4px; }
+/* 分类建议面板：宽度自适应内容，六个分类一排恰好包裹、不留空白（v1.63） */
+#catSuggest { right:auto; width:max-content; max-width:min(420px, calc(100vw - 40px)); }
+.pager { display:flex; align-items:center; justify-content:flex-end; gap:6px; padding-top:12px; font-size:12.5px; color:var(--text-2); }
+.pager button { height:32px; width:32px; padding:0; }
+.pager .muted { margin-right:6px; }
+
+/* 名称区单击选中 / 双击跳转（§6.3 v1.77）：名称区提示可点击，选中行底色覆盖 hover 态 */
+.tracks-tbl td.td-name { cursor:pointer; }
+.tracks-tbl tbody tr.row-sel td { background:var(--accent-weak); }
+
+/* 改判弹窗（§6.3：芯片点选，替代行内 5 个下拉） */
+.dim-row { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+.dim-label { flex:none; width:66px; font-size:12.5px; font-weight:500; color:var(--text-2); }
+.dim-conf { flex:none; margin-left:-6px; font-size:11px; color:var(--text-3); font-variant-numeric:tabular-nums; }
+.dim-candidates { margin:-4px 0 12px 78px; font-size:12px; color:var(--text-3); }
+.btn-group.wrap { flex-wrap:wrap; }
+.btn-group.wrap button { height:28px; padding:0 12px; font-size:12px; }
+/* 其它 Genre：在同一输入框内展示、添加和删除非程序管理标签 */
+.dim-row.dim-other { align-items:flex-start; }
+.dim-other .dim-label { line-height:32px; }
+.other-editor {
+  display:flex; flex:1; flex-wrap:wrap; align-items:center; gap:5px;
+  min-height:36px; padding:4px 6px; border:1px solid var(--border-strong);
+  border-radius:var(--r-input); background:var(--surface); cursor:text;
+}
+.other-editor:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-weak); }
+.other-tags { display:contents; }
+.other-tag {
+  display:inline-flex; align-items:center; gap:4px; max-width:100%; padding:2px 5px 2px 8px;
+  border-radius:999px; background:var(--neutral-bg); color:var(--neutral);
+  font-size:12px; line-height:20px; overflow-wrap:anywhere;
+}
+.other-tag button {
+  flex:none; width:17px; height:17px; padding:0; border-radius:50%;
+  background:transparent; color:var(--text-3); font-size:13px; line-height:15px;
+}
+.other-tag button:hover { background:var(--danger-bg); color:var(--danger); }
+.other-editor input.other-input {
+  flex:1; width:auto; min-width:130px; height:26px; padding:0 4px;
+  border:0; background:transparent; box-shadow:none;
+}
+.other-editor input.other-input:hover, .other-editor input.other-input:focus { border:0; box-shadow:none; }
+
+/* 曲目锁定：按设置的范围禁用对应按钮；改判保留鼠标事件用于只读悬停预览 */
+body.lock-review [data-lock="review"], body.lock-delete [data-lock="delete"] {
+  opacity:.5; filter:grayscale(.4);
+}
+body.lock-delete [data-lock="delete"] { pointer-events:none; }
+#lockBtn.locked, #settingsLockBtn.locked { color:var(--acc-danger); background:var(--danger-bg); }
+#lockBtn:disabled { opacity:.45; cursor:not-allowed; }
+
+/* 曲目锁定范围：胶囊选择按钮，选中态着色并显示勾标记；原生 checkbox 仅作状态载体（视觉隐藏，仍可键盘操作） */
+.check-row { display:flex; gap:10px; margin-top:2px; }
+.pick { position:relative; cursor:pointer; }
+.pick input { position:absolute; width:0; height:0; margin:0; opacity:0; pointer-events:none; }
+.pick span {
+  display:inline-flex; align-items:center; gap:6px; height:36px; padding:0 14px;
+  border:1px solid var(--border-strong); border-radius:999px; background:var(--surface-2);
+  color:var(--text-2); font-size:13px; transition:background .15s ease, border-color .15s ease, color .15s ease;
+}
+.pick span::before { content:''; display:inline-block; width:14px; text-align:center; font-weight:700; }
+.pick:hover span { border-color:color-mix(in srgb, var(--accent) 50%, var(--border-strong)); }
+.pick input:checked + span { background:var(--accent-weak); border-color:var(--accent); color:var(--accent); font-weight:600; }
+.pick input:checked + span::before { content:'✓'; }
+.pick input:disabled + span { background:var(--surface-2); border-color:var(--border-strong); color:var(--text-3); cursor:not-allowed; }
+.pick input:focus-visible + span { outline:2px solid var(--accent); outline-offset:2px; }
+
+/* 改判 hover 预览卡：只读、鼠标事件穿透，点击仍走完整改判弹窗 */
+.track-preview {
+  position:fixed; z-index:900; display:none; pointer-events:none;
+  min-width:200px; max-width:320px; padding:10px 12px;
+  background:var(--surface); border:1px solid var(--border-strong); border-radius:10px;
+  box-shadow:var(--shadow-pop); font-size:12px; color:var(--text-2);
+  opacity:0; transition:opacity .12s ease;
+}
+.track-preview.show { display:block; opacity:1; }
+.track-preview .tp-name { display:block; font-size:12.5px; font-weight:600; color:var(--text); margin-bottom:6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.track-preview .tp-row { display:flex; justify-content:space-between; gap:12px; line-height:20px; }
+.track-preview .tp-row b { font-weight:500; color:var(--text); text-align:right; overflow-wrap:anywhere; }
+.track-preview .tp-other { max-width:225px; }
+
+/* 置信度悬停快速提示（§5.5 v1.36，v1.41 两列对齐，v1.75 立即显示 + 紧凑框体）：替代原生 title 的约 1 秒等待 */
+.conf-tip {
+  position:fixed; z-index:900; display:none; pointer-events:none;
+  max-width:260px; padding:5px 9px;
+  background:var(--surface); border:1px solid var(--border-strong); border-radius:8px;
+  box-shadow:var(--shadow-pop); color:var(--text); font-size:12px; line-height:1.5;
+}
+.conf-tip.show { display:block; }
+/* 标签左 / 百分比右两列，数值列右对齐等宽，避免不同长度标签导致百分比参差 */
+.conf-tip .ct-row { display:flex; justify-content:space-between; align-items:baseline; gap:10px; line-height:18px; white-space:nowrap; }
+.conf-tip .ct-row + .ct-row { margin-top:2px; }
+.conf-tip .ct-row span { color:var(--text-2); }
+.conf-tip .ct-row b { font-weight:500; color:var(--text); text-align:right; font-variant-numeric:tabular-nums; }
+.conf-tip .ct-row:first-child b { font-weight:600; }
+
+/* 试听按钮与试听弹窗（§6.3 v1.46）：只读本地流式试听，供改判前听感复核 */
+/* v1.50：试听按钮贴操作列左端（状态列一侧），改判/删除仍靠右，消除右对齐列宽富余把试听推离状态列的问题 */
+.tracks-tbl td.actions .acts { display:flex; align-items:center; justify-content:flex-end; }
+.actions button.audition { height:34px; padding:0 14px; font-size:12.5px; margin-left:0; margin-right:auto; }
+/* 试听播放中态（§6.3 v1.51）：对应曲目行「试听」高亮并显示均衡器跳动竖条；暂停/结束/关闭/失败移除 .playing 恢复 play 图标 */
+.actions button.audition.playing { background:var(--accent-weak); border-color:var(--accent); color:var(--accent); }
+.audition .eq { position:relative; z-index:1; display:none; }
+.audition.playing > svg { display:none; }
+/* 宽度守恒（§6.3 v1.60）：.eq 与 .notes 等宽居中，播放中态切换不得改变按钮宽度 */
+.audition .notes { width:45px; justify-content:center; }
+.audition.playing .eq { display:inline-flex; align-items:flex-end; justify-content:center; gap:2px; height:12px; min-width:45px; }
+.audition.playing .eq i { width:2.5px; border-radius:1px; background:currentColor; transform-origin:bottom; animation:mf-eq 900ms ease-in-out infinite; }
+.audition.playing .eq i:nth-child(1) { height:6px; }
+.audition.playing .eq i:nth-child(2) { height:12px; animation-delay:150ms; }
+.audition.playing .eq i:nth-child(3) { height:9px; animation-delay:300ms; }
+@keyframes mf-eq { 0%,100% { transform:scaleY(.35); } 50% { transform:scaleY(1); } }
+/* 静止态彩符跳动（§6.3 v1.54/v1.57）：按钮内 4 个音符错峰跳动，周围 6 个环绕音符漂移；
+   颜色/相位由渲染时写入的 --nc/--nc2/--hop 行变量驱动，逐行不同；hover/聚焦仅冻结、音符保持可见（v1.57） */
+.actions button.audition { position:relative; }
+/* 淡化应用图标底纹（§6.3 v1.58）：复用 assets/logo-64.png，极低透明度，不抢文字与音符、不影响点击 */
+.audition::before {
+  content:''; position:absolute; inset:0; border-radius:inherit;
+  background:url('../assets/logo-64.png') center/cover no-repeat;
+  opacity:.12; pointer-events:none;
+}
+:root[data-theme="dark"] .audition::before { opacity:.18; }
+.audition.playing::before { opacity:.06; }
+.audition > svg { display:none; }
+.audition .notes { position:relative; z-index:1; display:inline-flex; align-items:flex-end; gap:1px; height:14px; }
+.audition .notes svg { color:var(--nc, var(--mf-pink)); transform-origin:bottom; animation:mf-note-hop .9s ease-in-out infinite; animation-delay:var(--hop, 0s); }
+.audition .notes svg:nth-child(2) { color:var(--nc2, var(--mf-orange)); animation-delay:calc(var(--hop, 0s) + .12s); }
+.audition .notes svg:nth-child(3) { color:var(--mf-indigo); animation-delay:calc(var(--hop, 0s) + .24s); }
+.audition .notes svg:nth-child(4) { color:var(--mf-orange); animation-delay:calc(var(--hop, 0s) + .36s); }
+/* 环绕 6 音符：上 / 左 / 右 / 下分布，漂移时长与相位交替（幅度 ±4–8px、1.6s/2.0s，避免被感知为静止），逐行经 --hop 错开 */
+.audition .fly { position:absolute; display:inline-flex; opacity:.7; pointer-events:none; }
+.audition .fly svg { animation:mf-note-wander 1.6s ease-in-out infinite; animation-delay:var(--hop, 0s); }
+.audition .fly.f1 { left:-9px; top:-8px; color:var(--nc, var(--mf-pink)); }
+.audition .fly.f2 { left:32%; top:-10px; color:var(--nc2, var(--mf-orange)); }
+.audition .fly.f2 svg { animation-delay:calc(var(--hop, 0s) + .33s); animation-duration:2s; }
+.audition .fly.f3 { right:-7px; top:-6px; color:var(--mf-indigo); }
+.audition .fly.f3 svg { animation-delay:calc(var(--hop, 0s) + .66s); }
+.audition .fly.f4 { left:-10px; top:12px; color:var(--mf-orange); }
+.audition .fly.f4 svg { animation-delay:calc(var(--hop, 0s) + .99s); animation-duration:2s; }
+.audition .fly.f5 { left:14px; bottom:-10px; color:var(--mf-pink); }
+.audition .fly.f5 svg { animation-delay:calc(var(--hop, 0s) + 1.32s); }
+.audition .fly.f6 { right:-8px; bottom:-9px; color:var(--mf-indigo); }
+.audition .fly.f6 svg { animation-delay:calc(var(--hop, 0s) + 1.65s); animation-duration:2s; }
+/* hover/聚焦：音符冻结但保持可见（v1.57），不淡出 */
+.audition:hover .notes svg, .audition:hover .fly svg,
+.audition:focus-visible .notes svg, .audition:focus-visible .fly svg { animation-play-state:paused; }
+.audition.playing .notes, .audition.playing .fly { display:none; }
+/* 弹窗打开冻结（§6.3 v1.55）：试听弹窗打开期间行内全部音符冻结在当前位置（不淡出），关闭后恢复 */
+.audition.aud-open .notes svg, .audition.aud-open .fly svg { animation-play-state:paused; }
+/* 性能闸门（§6.3 v1.54）：页面隐藏或文档后台时暂停全部音符动画，仅 transform/opacity 动画 */
+.page.hidden .audition .notes svg, .page.hidden .audition .fly svg,
+body.doc-hidden .audition .notes svg, body.doc-hidden .audition .fly svg { animation-play-state:paused; }
+@keyframes mf-note-hop { 0%,100% { transform:translateY(0); } 40% { transform:translateY(-4px); } }
+@keyframes mf-note-wander {
+  0%,100% { transform:translate(0,0) rotate(0deg); }
+  30% { transform:translate(4px,-8px) rotate(-14deg); }
+  60% { transform:translate(-4px,-2px) rotate(12deg); }
+}
+.aud-modal { width:min(520px,100%); }
+.aud-name { margin:0; font-size:12.5px; line-height:1.6; color:var(--text-3); word-break:break-all; }
+.aud-player { display:flex; align-items:center; gap:12px; margin-top:14px; }
+.aud-toggle {
+  flex:none; width:46px; height:46px; padding:0; border-radius:50%;
+  display:inline-flex; align-items:center; justify-content:center;
+  background:var(--mf-grad-btn); color:#fff;
+}
+/* 弹窗播放按钮（§6.3 v1.55/v1.57）：中央保留播放/暂停图标随状态切换；周围一圈 6 个彩色音符——播放时跳动（.on），暂停/结束/出错静止在原位 */
+.aud-toggle { position:relative; }
+.aud-ring { position:absolute; inset:-16px; pointer-events:none; }
+.aud-ring i { position:absolute; display:inline-flex; opacity:.8; }
+.aud-ring i:nth-child(1) { top:-3px; left:calc(50% - 5px); color:var(--mf-pink); }
+.aud-ring i:nth-child(2) { top:6px; right:-3px; color:var(--mf-orange); }
+.aud-ring i:nth-child(3) { top:calc(50% - 5px); right:-9px; color:var(--mf-indigo); }
+.aud-ring i:nth-child(4) { bottom:-3px; left:calc(50% - 5px); color:var(--mf-pink); }
+.aud-ring i:nth-child(5) { bottom:6px; left:-3px; color:var(--mf-orange); }
+.aud-ring i:nth-child(6) { top:calc(50% - 6px); left:-9px; color:var(--mf-indigo); }
+.aud-ring svg { transform-origin:bottom; animation:mf-note-hop .9s ease-in-out infinite; animation-play-state:paused; }
+.aud-ring i:nth-child(2) svg { animation-delay:.15s; }
+.aud-ring i:nth-child(3) svg { animation-delay:.3s; }
+.aud-ring i:nth-child(4) svg { animation-delay:.45s; }
+.aud-ring i:nth-child(5) svg { animation-delay:.6s; }
+.aud-ring i:nth-child(6) svg { animation-delay:.75s; }
+.aud-toggle.on .aud-ring svg { animation-play-state:running; }
+.aud-bar { position:relative; flex:1; height:8px; border-radius:999px; background:var(--track); cursor:pointer; touch-action:none; }
+.aud-bar::after { content:''; position:absolute; left:0; right:0; top:-8px; bottom:-8px; }
+/* v1.53：填充宽度 250ms 线性过渡平滑 timeupdate 离散跳变；指针拖动中（.scrubbing）临时关闭，预览即时跟手 */
+.aud-bar .aud-fill { position:absolute; left:0; top:0; height:100%; width:0; border-radius:999px; background:var(--mf-grad); transition:width .25s linear; }
+.aud-bar.scrubbing .aud-fill { transition:none; }
+.aud-time { flex:none; font-size:12px; color:var(--text-2); font-variant-numeric:tabular-nums; white-space:nowrap; }
+.aud-error { margin:10px 0 0; font-size:12.5px; color:var(--danger); line-height:1.6; }
+.aud-audio { display:none; }

@@ -1,0 +1,13 @@
+{
+  ".url": {
+    "MusicFlag.Application": {
+      "title": "音乐智能分类",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "gatewaySocket": "app.sock",
+      "gatewayPrefix": "/app/MusicFlag",
+      "url": "/app/MusicFlag/",
+      "allUsers": false
+    }
+  }
+}

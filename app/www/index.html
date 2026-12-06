@@ -1,0 +1,2854 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-theme-mode="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MusicFlag · 音乐智能分类</title>
+<base href="/app/MusicFlag/">
+<link rel="icon" type="image/png" href="assets/logo-64.png">
+<script>
+/* 主题状态机（GUI规范.md §4.2）：auto 默认，localStorage['mf-theme'] 持久化，
+   宿主同源可读 fnos-theme-mode（'10' 浅色 / '20' 深色，best-effort），?fnos-theme= 仅作首载初始值 */
+(function () {
+  var override = null;
+  function ls(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  function setLS(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+  function hostTheme() { return ({'10':'light','20':'dark'})[ls('fnos-theme-mode')] || null; }
+  function mediaTheme() { return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; }
+  var q = new URLSearchParams(location.search).get('fnos-theme');
+  if (q === 'light' || q === 'dark') {
+    setLS('mf-theme', q);
+    var u = new URL(location.href);
+    u.searchParams.delete('fnos-theme');
+    try { history.replaceState(null, '', u.pathname + u.search + u.hash); } catch (e) {}
+  }
+  function resolve() {
+    var saved = ls('mf-theme');
+    var mode = override || ((saved === 'light' || saved === 'dark') ? saved : 'auto');
+    var eff = mode === 'auto' ? (hostTheme() || mediaTheme()) : mode;
+    return { mode: mode, eff: eff };
+  }
+  function apply() {
+    var t = resolve(), root = document.documentElement;
+    root.dataset.theme = t.eff;
+    root.dataset.themeMode = t.mode;
+    root.style.colorScheme = t.eff;
+    document.dispatchEvent(new CustomEvent('mf-theme-change', { detail: t }));
+    return t;
+  }
+  window.mfApplyTheme = apply;
+  window.mfSetTheme = function (m) { override = m; setLS('mf-theme', m); apply(); };
+  apply();
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', function () {
+    if (document.documentElement.dataset.themeMode === 'auto') apply();
+  });
+  window.addEventListener('storage', function (e) {
+    if ((e.key === 'fnos-theme-mode' || e.key === 'mf-theme') &&
+        document.documentElement.dataset.themeMode === 'auto') apply();
+  });
+})();
+</script>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/layout.css">
+<link rel="stylesheet" href="css/components.css">
+<link rel="stylesheet" href="css/page-tracks.css">
+<link rel="stylesheet" href="css/page-tasks.css">
+<link rel="stylesheet" href="css/page-settings.css">
+<link rel="stylesheet" href="css/responsive.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+  <linearGradient id="mf-empty-grad" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#F9A03D"/><stop offset=".46" stop-color="#EE156F"/><stop offset="1" stop-color="#484BDE"/>
+  </linearGradient>
+</defs></svg>
+<header>
+  <div class="brand">
+    <img class="brand-logo" src="assets/logo-64.png" alt="MusicFlag 图标" width="32" height="32">
+    <div class="brand-text"><h1>MusicFlag</h1><span class="brand-sub">本地 AI 曲库整理 · 智能标签</span></div>
+  </div>
+  <nav>
+    <button data-page="home" class="active" aria-current="page">首页</button>
+    <button data-page="tracks">曲目</button>
+    <button data-page="tasks">任务</button>
+    <button data-page="settings">设置</button>
+  </nav>
+  <div class="top-actions">
+    <button id="themeBtn" class="icon-btn" aria-label="切换主题"></button>
+    <button id="refreshBtn" class="icon-btn" data-tip="刷新数据" aria-label="刷新数据"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/><path d="M20.5 3.8v3.4h-3.4"/></svg></button>
+  </div>
+</header>
+<main>
+  <!-- 首页 -->
+  <section id="page-home" class="page">
+    <div class="hero">
+      <div class="hero-text"><h2>曲库概览</h2></div>
+      <div class="hero-side">
+        <span id="heroStatus" class="chip chip-neutral"><i class="dot"></i>尚未扫描</span>
+        <span id="heroTime" class="hero-time">尚未扫描</span>
+      </div>
+      <svg class="hero-wave" width="220" height="72" viewBox="0 0 220 72" fill="none" aria-hidden="true">
+        <g stroke="#FFFFFF" stroke-width="3" stroke-linecap="round">
+          <path d="M10 30v12"/><path d="M30 22v28"/><path d="M50 12v48"/><path d="M70 26v20"/><path d="M90 18v36"/>
+          <path d="M110 10v52"/><path d="M130 24v24"/><path d="M150 16v40"/><path d="M170 28v16"/><path d="M190 20v32"/><path d="M210 30v12"/>
+        </g>
+      </svg>
+    </div>
+    <div class="cards skeleton">
+      <div class="card" data-accent="orange"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 16.2V5.4l8.5-1.9v10.6"/><circle cx="7" cy="18.4" r="2.6"/><circle cx="15.5" cy="16.2" r="2.6"/></svg></span>
+        <div class="c-body"><span class="c-label">曲目总数</span><div class="c-num"><b id="stTracks">-</b><span class="c-sub">已入库</span></div></div></div>
+      <div class="card" data-accent="warn"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>
+        <div class="c-body"><span class="c-label">待复核</span><div class="c-num"><b id="stReview" class="warn">-</b><span class="c-sub">置信度不足</span></div></div></div>
+      <div class="card" data-accent="ok"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
+        <div class="c-body"><span class="c-label">人工复核</span><div class="c-num"><b id="stManual">-</b><span class="c-sub">已确认</span></div></div></div>
+      <div class="card" data-accent="violet"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>
+        <div class="c-body"><span class="c-label">总时长</span><div class="c-num"><b id="stDuration">-</b><span class="c-sub">累计</span></div></div></div>
+      <div class="card" data-accent="indigo"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 4V2.8h6V4"/><path d="M9 11.5l2.2 2.2 4.3-4.2"/></svg></span>
+        <div class="c-body"><span class="c-label">任务总数</span><div class="c-num"><b id="stTasks">-</b><span class="c-sub">历史</span></div></div></div>
+      <div class="card" data-accent="danger"><span class="c-ic"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4.2 2.9 19.5a.8.8 0 0 0 .7 1.2h16.8a.8.8 0 0 0 .7-1.2L12 4.2z"/><path d="M12 10v4.5"/><path d="M12 17.6h.01"/></svg></span>
+        <div class="c-body"><span class="c-label">任务失败</span><div class="c-num"><b id="stFailed" class="danger">-</b><span class="c-sub">累计</span></div></div></div>
+    </div>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-type"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.8V5a1 1 0 0 1 1-1h6.8a1 1 0 0 1 .7.3l7.2 7.2a1 1 0 0 1 0 1.4l-6.8 6.8a1 1 0 0 1-1.4 0L4.3 12.5a1 1 0 0 1-.3-.7z"/><circle cx="8.5" cy="8.5" r="1.2"/></svg></span>
+        <h2>分类分布</h2>
+        <span class="panel-meta" id="distMeta"></span>
+      </div>
+      <div class="dist-grid">
+        <div class="dist-card" data-dim="instrument"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 16.2V5.4l8.5-1.9v10.6"/><circle cx="7" cy="18.4" r="2.6"/><circle cx="15.5" cy="16.2" r="2.6"/></svg>乐器</div><div id="distInstrument"></div></div>
+        <div class="dist-card" data-dim="mood"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M8.8 14a3.8 3.8 0 0 0 6.4 0"/><path d="M9.3 9.5h.01"/><path d="M14.7 9.5h.01"/></svg>情绪</div><div id="distMood"></div></div>
+        <div class="dist-card" data-dim="rhythm"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M3 12h2.5"/><path d="M8 8.5v7"/><path d="M12 5v14"/><path d="M16 8.5v7"/><path d="M18.5 12H21"/></svg>节奏</div><div id="distRhythm"></div></div>
+        <div class="dist-card" data-dim="type"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.8V5a1 1 0 0 1 1-1h6.8a1 1 0 0 1 .7.3l7.2 7.2a1 1 0 0 1 0 1.4l-6.8 6.8a1 1 0 0 1-1.4 0L4.3 12.5a1 1 0 0 1-.3-.7z"/><circle cx="8.5" cy="8.5" r="1.2"/></svg>类型</div><div id="distType"></div></div>
+        <div class="dist-card" data-dim="language"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17"/><path d="M12 3.5c2.6 2.3 4 5.2 4 8.5s-1.4 6.2-4 8.5c-2.6-2.3-4-5.2-4-8.5s1.4-6.2 4-8.5z"/></svg>语言</div><div id="distLanguage"></div></div>
+        <div class="dist-card" data-dim="other"><div class="dist-head"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 13.3 12.8 21a1.8 1.8 0 0 1-2.6 0L3 13.8V4.5A1.5 1.5 0 0 1 4.5 3h9.3l6.7 6.7a2.4 2.4 0 0 1 0 3.6z"/><circle cx="8" cy="8" r="1.3"/></svg>其它标签</div><div id="distOther"></div></div>
+      </div>
+    </section>
+  </section>
+
+  <!-- 曲目 -->
+  <section id="page-tracks" class="page hidden">
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-indigo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg></span>
+        <h2>曲目列表</h2>
+        <span class="panel-meta" id="tracksMeta"></span>
+        <p class="callout warn callout-mini"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/></svg>删除会从磁盘删除所有副本音频及同名歌词、封面图，不可撤销。</p>
+        <button id="lockBtn" class="icon-btn" aria-label="锁定曲目操作"></button>
+      </div>
+      <div class="toolbar">
+        <div class="search-box">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16.5 16.5 21 21"/></svg>
+          <input id="trackSearch" placeholder="搜索曲目名称或文件名称…" aria-label="搜索曲目或文件名称">
+          <button id="kwClearBtn" class="box-clear" hidden aria-label="清空关键字">✕</button>
+        </div>
+        <div class="chips-box" id="tagChipsBox">
+          <span class="chips-tags" id="tagChips"></span>
+          <input id="tagSearchInput" class="chips-input" placeholder="标签：点选或输入后回车" aria-label="按标签搜索">
+          <button id="tagClearBtn" class="box-clear" hidden aria-label="清空标签条件">✕</button>
+          <div class="chip-suggest" id="tagSuggest" hidden></div>
+        </div>
+        <div class="chips-box" id="catChipsBox">
+          <span class="chips-tags" id="catChips"></span>
+          <input id="catSearchInput" class="chips-input" placeholder="分类：选分类后输入 > < =" aria-label="按分类置信度搜索">
+          <button id="catClearBtn" class="box-clear" hidden aria-label="清空分类条件">✕</button>
+          <div class="chip-suggest" id="catSuggest" hidden></div>
+        </div>
+        <button id="searchBtn" class="primary" aria-label="执行服务端搜索"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16.5 16.5 21 21"/></svg>搜索</button>
+      </div>
+      <div class="table-wrap"><table class="tbl tracks-tbl"><thead><tr>
+        <th>音乐名称</th><th>类型</th><th>标签</th><th>置信度</th><th>状态</th><th>操作</th>
+      </tr></thead><tbody id="tracks">
+        <tr><td colspan="6"><div class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></td></tr>
+      </tbody></table></div>
+      <div class="pager" id="tracksPager"></div>
+    </section>
+  </section>
+
+  <!-- 任务 -->
+  <section id="page-tasks" class="page hidden">
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-type"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16.5 16.5 21 21"/></svg></span>
+        <div class="panel-title"><h2>扫描配置</h2><p>只有配有同名歌词或同名封面图的音频文件才会进入扫描；下面的勾选和关键字只限定本次扫描的范围，不会改动设置页中的目录配置。</p></div>
+      </div>
+      <div class="row">
+        <div style="flex:2"><label for="scanKeywords">目录/文件关键字</label><input id="scanKeywords" placeholder="如：周杰伦 演唱会，多个用空格或逗号分隔，留空不限"></div>
+        <div style="flex:none"><label>扫描方式</label><div class="btn-group" id="scanModeGroup"><button type="button" data-v="incremental" class="active">增量扫描</button><button type="button" data-v="full">全量重新识别</button></div></div>
+        <div style="flex:none"><label>&nbsp;</label><button id="startScanBtn" class="primary btn-lg" style="margin-left:12px"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16.5 16.5 21 21"/></svg>开始扫描</button></div>
+      </div>
+      <p class="helper">全量重新识别会忽略未变更文件的缓存，但保留人工改判结果。</p>
+      <label style="margin-top:14px">扫描目标</label>
+      <div id="scanDirs" class="scan-dirs"></div>
+      <p class="cfg-actions"><span id="scanScopeHint" class="muted"></span></p>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-indigo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="4" width="14" height="16" rx="2"/><path d="M9 4V2.8h6V4"/><path d="M9 11.5l2.2 2.2 4.3-4.2"/></svg></span>
+        <h2>当前任务</h2>
+      </div>
+      <div id="currentTask"><div class="sk sk-row"></div><div class="sk sk-row"></div></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-neutral"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>
+        <h2>任务记录</h2>
+      </div>
+      <div class="table-wrap"><table class="tbl tasks-tbl"><thead><tr><th>ID</th><th>类型</th><th>状态</th><th>进度</th><th>失败</th><th>更新时间</th><th>操作</th></tr></thead>
+      <tbody id="tasks"></tbody></table></div>
+    </section>
+  </section>
+
+  <!-- 设置 -->
+  <section id="page-settings" class="page hidden">
+    <div class="savebar" id="savebar">
+      <span class="muted">修改以下配置后，点击保存才会写入。</span>
+      <span class="dirty-dot"><i></i>有未保存的修改</span>
+      <button id="settingsLockBtn" class="icon-btn" aria-label="锁定设置"></button>
+      <button id="saveSettings" class="primary btn-lg">保存设置</button>
+      <span id="saveHint" class="muted"></span>
+    </div>
+    <fieldset id="settingsBody" class="settings-body">
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">01</span>
+        <span class="p-ic ic-orange"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg></span>
+        <div class="panel-title"><h2>音乐目录</h2><p>支持添加多个目录，每条可单独移除</p></div>
+      </div>
+      <div id="musicDirList"></div>
+      <div class="row" style="margin-top:10px">
+        <div style="flex:3"><label for="musicDirInput">手动添加路径</label><input id="musicDirInput" placeholder="输入路径后回车或点「添加」"></div>
+        <div style="flex:none"><label>&nbsp;</label><span style="display:flex;gap:8px"><button id="addDirBtn" class="secondary"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>添加</button><button id="pickDirBtn" class="secondary"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>选择目录</button></span></div>
+      </div>
+      <p class="callout info"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>「选择目录」会调用 fnOS 文件管理器选取文件夹，并自动完成应用授权。</p>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">02</span>
+        <span class="p-ic ic-indigo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg></span>
+        <div class="panel-title"><h2>曲目列表</h2><p>曲目页每页条数与操作锁定，设置页也使用同一自动锁定时间</p></div>
+      </div>
+      <div class="row">
+        <div><label for="pageSize">曲目列表每页显示</label>
+          <div class="input-suffix"><input id="pageSize" inputmode="numeric" style="width:110px"><span>条</span></div>
+          <p class="helper">曲目列表按该条数分页显示，超出部分翻页查看（默认 50 条，最小 5 条）。</p>
+        </div>
+        <div><label for="lockTimeout">解锁自动锁定</label>
+          <div class="input-suffix"><input id="lockTimeout" inputmode="numeric" style="width:110px"><span>秒</span></div>
+          <p class="helper">解锁后若超过该秒数没有进行改判、删除或修改设置的操作，将自动重新进入锁定状态（默认 900 秒；设为 0 表示不自动锁定，需手动点击「锁定」）。</p>
+        </div>
+        <div><label>曲目锁定范围</label>
+          <div class="check-row">
+            <label class="pick"><input type="checkbox" id="lockReview"><span>改判</span></label>
+            <label class="pick"><input type="checkbox" id="lockDelete"><span>删除</span></label>
+          </div>
+          <p class="helper">曲目页「锁定」按钮生效的范围，默认锁定「改判」和「删除」，可只选其一或都不选（都不选时锁定按钮不可用）。</p>
+        </div>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">03</span>
+        <span class="p-ic ic-violet"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13.6A8.2 8.2 0 1 1 10.4 4a6.6 6.6 0 0 0 9.6 9.6z"/></svg></span>
+        <div class="panel-title"><h2>静默时段</h2><p>静默期不发起新处理，结束后自动续跑</p></div>
+      </div>
+      <div class="btn-group" style="margin-bottom:12px">
+        <button id="modeDaily">按天</button><button id="modeWeekly">按周</button>
+      </div>
+      <div id="quietRules"></div>
+      <div style="margin-top:10px"><button id="addRule" class="secondary"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>添加时间段</button></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">04</span>
+        <span class="p-ic ic-indigo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>
+        <div class="panel-title"><h2>定时任务</h2><p>按设定时间自动创建扫描任务，触发后可在「任务」页查看进度</p></div>
+      </div>
+      <div class="row" style="margin-bottom:12px">
+        <div style="flex:none"><label>启用定时任务</label><div class="btn-group" id="schedEnabledGroup"><button type="button" data-v="false">关闭</button><button type="button" data-v="true">开启</button></div></div>
+      </div>
+      <div id="schedBody" style="display:none">
+        <div class="row" style="margin-bottom:12px">
+          <div style="flex:none"><label>触发周期</label><div class="btn-group" id="schedTypeGroup"><button type="button" data-v="daily">每天</button><button type="button" data-v="weekly">每周</button><button type="button" data-v="monthly">每月</button><button type="button" data-v="once">指定日期</button></div></div>
+          <div style="flex:none;display:none" id="schedDateWrap"><label for="schedDate">执行日期</label><input id="schedDate" type="date" style="width:160px"></div>
+          <div style="flex:none;display:none" id="schedWeekdaysWrap"><label for="schedWeekdays">每周执行日</label><input id="schedWeekdays" style="width:170px" placeholder="如：1,3 或 -1"></div>
+          <div style="flex:none;display:none" id="schedDaysWrap"><label for="schedDays">每月执行日</label><input id="schedDays" style="width:170px" placeholder="如：0,15,-1"></div>
+          <div style="flex:none"><label for="schedTime">执行时间</label><input id="schedTime" type="time" style="width:130px"></div>
+        </div>
+        <p class="helper" id="schedRuleHint" style="margin-bottom:12px"></p>
+        <div class="row">
+          <div style="flex:2"><label for="schedKeywords">目录/文件关键字</label><div style="display:flex;gap:8px"><input id="schedKeywords" style="flex:1" placeholder="如：周杰伦 演唱会，多个用空格或逗号分隔，留空不限"><button type="button" id="schedKeywordsLock" class="secondary" style="flex:none">确定</button></div></div>
+          <div style="flex:none"><label>扫描方式</label><div class="btn-group" id="schedModeGroup"><button type="button" data-v="incremental">增量扫描</button><button type="button" data-v="full">全量重新识别</button></div></div>
+          <div style="flex:none"><label>回写 Genre</label><div class="btn-group" id="schedSyncGroup"><button type="button" data-v="false">关闭</button><button type="button" data-v="true">开启</button></div></div>
+        </div>
+        <p class="helper">「回写 Genre」只控制定时任务自身，与设置页「回写 Genre」的全局开关相互独立。</p>
+        <label style="margin-top:14px">扫描目标</label>
+        <div id="schedDirs" class="scan-dirs"></div>
+        <p class="helper">若触发时已有任务正在运行，本次定时会等当前任务结束后再创建；未启用或所选目录无可用音频时不会创建任务。</p>
+      </div>
+    </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">05</span>
+        <span class="p-ic ic-type"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.8V5a1 1 0 0 1 1-1h6.8a1 1 0 0 1 .7.3l7.2 7.2a1 1 0 0 1 0 1.4l-6.8 6.8a1 1 0 0 1-1.4 0L4.3 12.5a1 1 0 0 1-.3-.7z"/><circle cx="8.5" cy="8.5" r="1.2"/></svg></span>
+        <div class="panel-title"><h2>回写 Genre</h2><p>按封闭字典写入音频文件 Genre 标签。此开关控制任务页手动扫描是否回写；曲目改判后始终回写，定时任务由自身开关独立控制。</p></div>
+      </div>
+      <div class="row" style="align-items:center">
+        <div style="flex:none;min-width:0"><div class="btn-group" id="syncGroup"><button data-v="false">关闭</button><button data-v="true">开启</button></div></div>
+        <div id="thresholdWrap" style="flex:none;display:flex;align-items:center;gap:6px" hidden><label for="confidenceThreshold" style="margin-bottom:0;white-space:nowrap">回写置信度门槛（%）</label>
+          <input id="confidenceThreshold" inputmode="numeric" type="text" style="width:120px" placeholder="50">
+        </div>
+        <p class="helper" id="thresholdHint" style="flex:1;min-width:0;margin:0" hidden>综合置信度达到门槛才回写。推荐 50–65：越低写入越多，越高越严格；同时决定曲目列表的「待复核」标记。</p>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <div><label for="weightType">类型权重</label><input id="weightType" inputmode="numeric" type="text" style="width:120px" placeholder="1"></div>
+        <div><label for="weightInstrument">乐器权重</label><input id="weightInstrument" inputmode="numeric" type="text" style="width:120px" placeholder="1"></div>
+        <div><label for="weightMood">情绪权重</label><input id="weightMood" inputmode="numeric" type="text" style="width:120px" placeholder="1"></div>
+        <div><label for="weightLanguage">语言权重</label><input id="weightLanguage" inputmode="numeric" type="text" style="width:120px" placeholder="1"></div>
+        <div><label for="weightRhythm">节奏权重</label><input id="weightRhythm" inputmode="numeric" type="text" style="width:120px" placeholder="1"></div>
+      </div>
+      <p class="helper">综合置信度 = 各有效维度置信度按权重的加权平均，缺失维度不计入；修改后立即重算未人工复核曲目的综合置信度与待复核状态，无需重新识别。</p>
+      <p class="callout warn"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4.2 2.9 19.5a.8.8 0 0 0 .7 1.2h16.8a.8.8 0 0 0 .7-1.2L12 4.2z"/><path d="M12 10v4.5"/><path d="M12 17.6h.01"/></svg>开启后扫描完成且置信度达标时，自动把分类结果写回音频文件的 Genre 标签，保留范围外标签，只更新封闭字典中的标签；这会实际修改磁盘上的音频文件并同步更新缓存记录，请确保重要音频已备份。</p>
+    </section>
+    </fieldset>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="sec-no">06</span>
+        <span class="p-ic ic-neutral"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2.5V6M15 2.5V6M9 18v3.5M15 18v3.5M2.5 9H6M2.5 15H6M18 9h3.5M18 15h3.5"/></svg></span>
+        <div class="panel-title"><h2>其他</h2><p>推理进程、任务记录与模型文件维护</p></div>
+      </div>
+      <div class="row">
+        <div><label for="idleTimeout">推理进程空闲超时</label>
+          <div class="input-suffix"><input id="idleTimeout" inputmode="numeric" style="width:110px"><span>秒</span></div>
+          <p class="helper">推理进程空闲超过该时间自动退出以释放内存（默认 600 秒）。</p>
+        </div>
+        <div><label for="taskLimit">任务记录保留数量</label>
+          <div class="input-suffix"><input id="taskLimit" inputmode="numeric" style="width:110px"><span>条</span></div>
+          <p class="helper">已结束任务超过该数量时自动清理最早的记录（默认 50 条），防止日志过大。</p>
+        </div>
+      </div>
+      <div style="margin-top:18px;border-top:1px solid var(--border);padding-top:16px">
+        <label style="font-size:13px;font-weight:600;color:var(--text)">模型文件状态</label>
+        <p id="modelStatusText" class="muted">读取中…</p>
+        <p id="modelStatusDetail" class="helper" style="overflow-wrap:anywhere"></p>
+        <p id="modelStatusTimes" class="helper"></p>
+        <p class="helper model-source-links">默认下载源：<a href="https://gitee.com/binai0/musicflag-models/releases/tag/v1" target="_blank" rel="noopener">Gitee</a> · <a href="https://github.com/dx838/musicflag-models/releases/tag/v1" target="_blank" rel="noopener">GitHub</a>（Gitee 优先，失败自动切换 GitHub）</p>
+        <div class="row" style="margin-top:12px">
+          <div><label for="modelParts">模型分包（.part-001 起，全选）</label><input id="modelParts" type="file" multiple></div>
+          <div><label for="modelManifest">分包摘要（.parts.sha256）</label><input id="modelManifest" type="file" accept=".sha256"></div>
+        </div>
+        <p class="helper">下载失败或离线时可从上方发布页手动下载全部分包，一次性全选并选择同一摘要文件上传。服务端逐个校验分包 SHA256，按摘要顺序合并再核对完整包 SHA256；摘要未变化时不重新安装。</p>
+        <div style="display:flex;gap:12px;flex-wrap:wrap">
+          <button type="button" id="downloadModels" class="secondary">检查更新并下载</button>
+          <button type="button" id="uploadModels" class="secondary">上传并校验</button>
+        </div>
+      </div>
+    </section>
+  </section>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<script type="module">
+import { ICONS, icon, emptyArt, emptyState, trimPromise, codeLabels, dimLabel, weekdays, DIMS, managedGenres, isManagedOtherGenre, nf, getJSON, postJSON, esc, copyText, parseJSONObject, fmtDuration, toast, openModal, openTaskLogModal, setBtnLoading, clearBtnLoading } from './js/core.js';
+/* 试听彩符色板（§6.3 v1.58）：应用图标三色（橙 / 洋红 / 靛蓝，同 --mf-grad-brand），按曲目哈希逐行取色 */
+const NOTE_COLORS = ['var(--mf-orange)', 'var(--mf-pink)', 'var(--mf-indigo)'];
+
+
+/* ===== 主题按钮（§4.3） ===== */
+const themeBtn = document.getElementById('themeBtn');
+const themeOrder = ['auto', 'light', 'dark'];
+function renderThemeBtn() {
+  const mode = document.documentElement.dataset.themeMode || 'auto';
+  const eff = document.documentElement.dataset.theme || 'light';
+  const tip = {auto:'跟随系统', light:'浅色', dark:'深色'}[mode] + ' · 当前' + (eff === 'dark' ? '深色' : '浅色');
+  themeBtn.innerHTML = icon(mode === 'light' ? 'sun' : mode === 'dark' ? 'moon' : 'monitor', 16);
+  themeBtn.setAttribute('aria-label', '切换主题，' + tip);
+  themeBtn.title = tip;
+  themeBtn.dataset.tip = tip;
+}
+themeBtn.addEventListener('click', () => {
+  const m = document.documentElement.dataset.themeMode || 'auto';
+  window.mfSetTheme(themeOrder[(themeOrder.indexOf(m) + 1) % themeOrder.length]);
+});
+renderThemeBtn();
+document.addEventListener('mf-theme-change', renderThemeBtn);
+
+/* ===== 曲目锁定（防误操作）：仅作用于曲目页，范围在设置中配置，持久化到 localStorage ===== */
+const lockBtn = document.getElementById('lockBtn');
+let tracksLocked = false;
+let lockScope = {review: true, delete: true}; // 默认锁定改判和删除，由设置覆盖
+let lockTimeout = 900; // 解锁后无改判/删除操作自动重新锁定的秒数，0 表示需手动锁定，由设置覆盖
+let lockTimer = 0;
+let tracksVisited = false; // 本次会话是否已进入过曲目页：首次进入自动锁定，之后导航切回不强制锁定
+const scopeText = () => [lockScope.review && '改判', lockScope.delete && '删除'].filter(Boolean).join('和');
+try { tracksLocked = localStorage.getItem('mf-locked') === '1'; } catch (e) {}
+function clearLockTimer() { clearTimeout(lockTimer); lockTimer = 0; }
+function armLockTimer() {
+  clearLockTimer();
+  if (tracksLocked || lockTimeout <= 0) return;
+  lockTimer = setTimeout(() => {
+    lockTimer = 0;
+    tracksLocked = true;
+    try { localStorage.setItem('mf-locked', '1'); } catch (e) {}
+    renderLock();
+    toast('长时间无操作，已自动锁定曲目操作', 'info');
+  }, lockTimeout * 1000);
+}
+function renderLock() {
+  const anyScope = lockScope.review || lockScope.delete;
+  lockBtn.disabled = !anyScope;
+  lockBtn.innerHTML = icon(tracksLocked ? 'lock' : 'unlock', 16);
+  lockBtn.classList.toggle('locked', tracksLocked);
+  const tip = !anyScope ? '未选择锁定范围：设置 → 曲目列表 → 曲目锁定范围'
+    : tracksLocked ? `已锁定曲目${scopeText()}，点击解锁`
+    : lockTimeout > 0 ? `已解锁曲目操作，${lockTimeout} 秒内无改判、删除操作将自动锁定`
+    : `已解锁曲目操作，点击锁定`;
+  lockBtn.setAttribute('aria-label', tip);
+  lockBtn.dataset.tip = tip;
+  document.body.classList.toggle('lock-review', tracksLocked && lockScope.review);
+  document.body.classList.toggle('lock-delete', tracksLocked && lockScope.delete);
+}
+lockBtn.addEventListener('click', () => {
+  tracksLocked = !tracksLocked;
+  try { localStorage.setItem('mf-locked', tracksLocked ? '1' : '0'); } catch (e) {}
+  if (tracksLocked) clearLockTimer(); else armLockTimer(); // 解锁后启动自动锁定计时，手动锁定即取消
+  renderLock();
+  toast(tracksLocked ? `已锁定曲目${scopeText()}操作` : '已解锁曲目操作', 'success');
+});
+// 键盘兜底：鼠标路径由 CSS 或点击委托拦截，Enter/Space 触发按钮点击在此拦截
+document.addEventListener('keydown', e => {
+  if (!tracksLocked || (e.key !== 'Enter' && e.key !== ' ')) return;
+  if (e.target.closest && e.target.closest('[data-lock="review"],[data-lock="delete"]')) {
+    e.preventDefault(); e.stopPropagation();
+    toast(`曲目${scopeText()}已锁定，请先解锁`, 'warn');
+  }
+}, true);
+renderLock();
+
+/* ===== 页面切换 ===== */
+function showPage(name) {
+  hideConfTip(); // 切页时隐藏置信度提示，避免浮层停留在其它页面
+  document.querySelectorAll('nav button').forEach(b => {
+    const on = b.dataset.page === name;
+    b.classList.toggle('active', on);
+    if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('hidden', p.id !== 'page-' + name));
+  // 新会话首次进入曲目页自动锁定（防误删）；同会话内导航切回不强制锁定，页内刷新、翻页也不触发
+  if (name === 'tracks' && !tracksVisited) {
+    tracksVisited = true;
+    if (!tracksLocked && (lockScope.review || lockScope.delete)) {
+      tracksLocked = true;
+      try { localStorage.setItem('mf-locked', '1'); } catch (e) {}
+      clearLockTimer();
+      renderLock();
+    }
+  }
+  // 切回曲目页时立即校验当前页的真实标签状态
+  if (name === 'tracks') verifyCurrentPage();
+  // 进入设置页时重新加载，把访问权限中新授权的目录并入音乐目录（有未保存修改时跳过，避免覆盖）
+  if (name === 'settings' && !savebarEl.classList.contains('dirty')) {
+    loadSettings().catch(e => toast(e.message, 'error'));
+  }
+  // 设置页首次进入强制锁定（与会话内的曲目页一致），避免上次解锁状态被延续到误操作
+  if (name === 'settings' && !settingsVisited) {
+    settingsVisited = true;
+    if (!settingsLocked) {
+      settingsLocked = true;
+      try { localStorage.setItem('mf-settings-locked', '1'); } catch (e) {}
+      clearSettingsLockTimer();
+      renderSettingsLock();
+    }
+  }
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => showPage(b.dataset.page));
+
+/* ===== 首页统计 ===== */
+function renderDist(el, counts, total, maxRows = 0, emptyHint = '先设置音乐目录并扫描，即可生成分类分布') {
+  const keys = Object.keys(counts).sort((a,b) => counts[b]-counts[a] || a.localeCompare(b, 'zh-CN'));
+  const shown = maxRows > 0 ? keys.slice(0, maxRows) : keys;
+  const rows = shown.map(k => {
+    const pct = total ? Math.round(counts[k]*100/total) : 0;
+    const label = esc(codeLabels[k] || k);
+    return `<div class="dist-row"><span class="name" title="${label}">${label}</span>
+      <span class="bar"><i style="width:${pct}%;min-width:${pct > 0 ? 2 : 0}px"></i></span><span class="num">${nf.format(counts[k])} · ${pct}%</span></div>`;
+  }).join('');
+  const more = maxRows > 0 && keys.length > maxRows ? `<div class="dist-more">另有 ${nf.format(keys.length - maxRows)} 项</div>` : '';
+  el.innerHTML = keys.length ? rows + more : emptyState('暂无数据', emptyHint);
+}
+function renderHome(trackList, taskList) {
+  const reviewed = trackList.filter(t => t.manual_review).length;
+  const pending = trackList.filter(t => t.uncertain || !t.manual_review).length;
+  const duration = trackList.reduce((s,t) => s + Number(t.duration || 0), 0);
+  const failed = taskList.reduce((s,t) => s + Number(t.failed_count || 0), 0);
+  document.getElementById('stTracks').textContent = nf.format(trackList.length);
+  document.getElementById('stReview').textContent = nf.format(pending);
+  document.getElementById('stManual').textContent = nf.format(reviewed);
+  document.getElementById('stDuration').textContent = fmtDuration(duration);
+  document.getElementById('stTasks').textContent = nf.format(taskList.length);
+  document.getElementById('stFailed').textContent = nf.format(failed);
+  const dist = key => { const m = {}; for (const t of trackList) if (t[key]) m[t[key]] = (m[t[key]] || 0) + 1; return m; };
+  renderDist(document.getElementById('distInstrument'), dist('instrument'), trackList.length);
+  renderDist(document.getElementById('distMood'), dist('mood'), trackList.length);
+  renderDist(document.getElementById('distRhythm'), dist('rhythm'), trackList.length);
+  renderDist(document.getElementById('distType'), dist('music_type'), trackList.length);
+  renderDist(document.getElementById('distLanguage'), dist('language'), trackList.length);
+  // 其它标签只统计库内已存值：null（尚未读取）跳过，管理值与 MC- 前缀剔除，同曲目内同名去重
+  const otherCounts = Object.create(null);
+  for (const t of trackList) {
+    if (!Array.isArray(t.other_genre)) continue;
+    for (const v of new Set(t.other_genre.map(x => String(x).trim()).filter(x => x && !isManagedOtherGenre(x)))) {
+      otherCounts[v] = (otherCounts[v] || 0) + 1;
+    }
+  }
+  // 其它标签为空（库内无任何已读取标签）时整卡隐藏（GUI规范 v1.79），其余分类卡自动回流补位
+  const otherEl = document.getElementById('distOther');
+  const otherCard = otherEl.closest('.dist-card');
+  if (Object.keys(otherCounts).length) {
+    otherCard.hidden = false;
+    renderDist(otherEl, otherCounts, trackList.length, 8, '仅统计库内已读取的标签，可在曲目页改判时添加');
+  } else {
+    otherCard.hidden = true;
+    otherEl.innerHTML = '';
+  }
+  document.getElementById('distMeta').textContent = trackList.length ? `共 ${nf.format(trackList.length)} 首` : '';
+  // Hero：最近任务更新时间 + 状态 chip（复用 /api/tasks，无新增 API）
+  const latest = taskList.reduce((m, t) => Math.max(m, Number(t.updated_at || 0)), 0);
+  document.getElementById('heroTime').textContent =
+    latest ? '最近更新 ' + new Date(latest * 1000).toLocaleString('zh-CN', {hour12: false}) : '尚未扫描';
+  const running = taskList.some(t => t.status === 'running');
+  const paused = taskList.some(t => t.status === 'paused');
+  const failedTask = taskList.some(t => t.status === 'failed');
+  const hero = document.getElementById('heroStatus');
+  if (running) { hero.className = 'chip chip-info'; hero.innerHTML = '<i class="dot"></i>任务进行中'; }
+  else if (paused) { hero.className = 'chip chip-warn'; hero.innerHTML = '<i class="dot"></i>任务已暂停'; }
+  else if (failedTask) { hero.className = 'chip chip-danger'; hero.innerHTML = '<i class="dot"></i>存在失败任务'; }
+  else { hero.className = 'chip chip-neutral'; hero.innerHTML = '<i class="dot"></i>' + (taskList.length ? '空闲' : '尚未扫描'); }
+}
+
+/* ===== 曲目（搜索 + 分页 + 改判弹窗） ===== */
+function baseName(p) {
+  const f = String(p || '').split('/').pop();
+  return f.replace(/\.[^.]+$/, '') || f;
+}
+// 父目录（v1.77）：双击曲名跳转文件管理器时，取真实路径的所在文件夹；无分隔符时原样返回
+function dirName(p) {
+  const s = String(p || '');
+  const i = s.lastIndexOf('/');
+  return i > 0 ? s.slice(0, i) : s;
+}
+// tagOverrides：按 file_id 缓存服务端校验出的真实标签状态（synced/unsynced/checking），
+// 命中时覆盖原有的时间戳推断逻辑；不存在则回落旧逻辑。
+let tagOverrides = {};
+// 标签回写状态：提示数据库识别结果、人工改判与音频文件 Genre 之间的差异
+function tagStateHtml(t) {
+  const ov = tagOverrides[t.file_id];
+  if (ov === 'synced') {
+    return `<span class="tag-state ts-ok" title="已校验：音频文件标签与数据库完全一致">${icon('check', 11)}</span>`;
+  }
+  if (ov === 'unsynced') {
+    return `<span class="tag-state ts-pending" title="已校验：音频文件标签与数据库不一致，待回写">${icon('refresh', 11)}</span>`;
+  }
+  if (ov === 'checking') {
+    return `<span class="tag-state ts-checking" title="检测到文件变更，正在校验音频文件标签…">${icon('refresh', 11)}</span>`;
+  }
+  const tagged = Number(t.tagged_at || 0);
+  const updated = Number(t.updated_at || 0);
+  const reviewed = Number(t.manual_review || 0) === 1;
+  if (tagged > 0 && updated <= tagged) {
+    return `<span class="tag-state ts-ok" title="已写入音频文件：Genre 与数据库一致">${icon('check', 11)}</span>`;
+  }
+  if (reviewed) {
+    return `<span class="tag-state ts-pending" title="${tagged ? '人工改判结果尚未写入音频文件' : '有人工改判数据，尚未写入音频文件'}">${icon('tag', 11)}</span>`;
+  }
+  if (tagged === 0) {
+    return `<span class="tag-state ts-none" title="尚未写入音频文件：可能未开启回写或置信度未达标">${icon('tag', 11)}</span>`;
+  }
+  return `<span class="tag-state ts-pending" title="数据库有新的识别结果，尚未写入音频文件">${icon('refresh', 11)}</span>`;
+}
+let allTracks = [], pageSize = 50, curPage = 1, trackSearch = '';
+// 结构化搜索状态（GUI规范.md §6.3 v1.61）：三框条件 + 服务端搜索结果模式
+let tagConds = [];   // [{name, negate}]，name 为系统标签展示值或其它标签文本
+let catConds = [];   // [{field, op, value}]，op ∈ '<' '=' '>'；value 为 null 表示待输入的草稿
+let searchResults = null; // 非 null 时处于搜索结果模式（服务端返回的匹配子集）
+let searchLoading = false;
+const expandedPaths = new Set(); // 已展开全部副本的曲目 key
+let selectedTrackKey = null;     // 单击选中的曲目 key（§6.3 v1.77），表格重建按键恢复
+let trackClickTimer = 0;         // 名称区单击延迟提交定时器（与双击区分）
+const isModalOpen = () => !!document.querySelector('.modal-overlay');
+function mergeTracks(trackList, filesList) {
+  // 同一首歌可能存在于多个目录（files 表多条路径映射同一个 file_id），合并为一行展示；
+  // paths 用语义化路径展示，realPaths 逐条保留真实 path 供点击复制（v1.42）
+  const byId = {};
+  (filesList || []).forEach(f => (byId[f.file_id] = byId[f.file_id] || []).push(f));
+  return (trackList || []).map(t => {
+    const fs = (byId[t.file_id] && byId[t.file_id].length)
+      ? byId[t.file_id] : [{path: t.file_path, display_path: t.display_file_path}];
+    return {
+      ...t,
+      paths: fs.map(f => f.display_path || f.path),
+      realPaths: fs.map(f => f.path)
+    };
+  });
+}
+function renderTracks(trackList, filesList) {
+  allTracks = mergeTracks(trackList, filesList);
+  renderTracksPage();
+}
+// 展示基底：搜索结果模式下用服务端返回的匹配子集，轮询刷新不覆盖显示
+const displayBase = () => searchResults || allTracks;
+// 标签条件真值：系统标签为对应维度当前标签等值，其它标签为 other_genre 包含（忽略大小写）
+function tagCondHit(t, name) {
+  for (const d of DIMS) {
+    const code = t[d.field];
+    if (code && (code === name || dimLabel(d.field, code) === name)) return true;
+  }
+  const low = name.toLowerCase();
+  return (t.other_genre || []).some(g => String(g).trim().toLowerCase() === low);
+}
+// 分类字段对应的置信度（0–1）；语言维度负值按 1+v 换算，缺失返回 null
+function dimConfValue(t, field) {
+  if (field === 'confidence') return Number(t.confidence || 0);
+  const v = t[field === 'type' ? 'dc_type' : `dc_${field}`];
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  return v < 0 ? 1 + v : v;
+}
+// 语言维度原值（负值不换算）；用于负数值条件的「无歌词」检索，与后端口径一致
+function dimConfRaw(t, field) {
+  if (field === 'confidence') return Number(t.confidence || 0);
+  const v = t[field === 'type' ? 'dc_type' : `dc_${field}`];
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+// 客户端即时过滤：关键字（空格分词 AND）+ 标签条件 AND + 分类条件 AND
+function clientMatch(t) {
+  const kw = trackSearch.trim();
+  if (kw) {
+    const parts = kw.split(/\s+/).filter(Boolean).map(s => s.toLowerCase());
+    if (parts.length && !t.paths.some(p => {
+      const b = baseName(p).toLowerCase();
+      return parts.every(s => b.includes(s));
+    })) return false;
+  }
+  for (const c of tagConds) {
+    if (tagCondHit(t, c.name) === c.negate) return false;
+  }
+  for (const c of catConds) {
+    // 正值/零按换算后的展示值比较；负值按语言维度原值比较（检索无歌词记录）
+    const v = c.value < 0 ? dimConfRaw(t, c.field) : dimConfValue(t, c.field);
+    if (v == null) return false;
+    const target = Number(c.value) / 100;
+    if (c.op === '<' ? !(v < target) : c.op === '>' ? !(v > target) : !(Math.abs(v - target) <= 5e-4)) return false;
+  }
+  return true;
+}
+const hasSearchConds = () => !!(trackSearch.trim() || tagConds.length || catConds.length);
+function renderTracksPage() {
+  hidePreview(); // 表格重建后原按钮已不存在，预览卡随之隐藏
+  hideConfTip(); // 表格重建后置信度锚点失效，提示同步隐藏
+  const wrap = document.querySelector('#page-tracks .table-wrap');
+  const st = wrap ? {top: wrap.scrollTop, left: wrap.scrollLeft} : null;
+  const base = displayBase();
+  const list = hasSearchConds() ? base.filter(clientMatch) : base;
+  const pages = Math.max(1, Math.ceil(list.length / pageSize));
+  if (curPage > pages) curPage = pages;
+  document.getElementById('tracksMeta').textContent =
+    searchResults ? (list.length ? `搜索结果 共 ${nf.format(list.length)} 首（全部 ${nf.format(allTracks.length)} 首）` : '')
+      : (list.length ? `共 ${nf.format(list.length)} 首${hasSearchConds() ? `（全部 ${nf.format(allTracks.length)} 首）` : ''}` : '');
+  document.getElementById('tracks').innerHTML = list.slice((curPage - 1) * pageSize, curPage * pageSize).map(t => {
+    // 五维标签：维度色 chip（§3.5）；悬停立即显示该维度置信度百分数（v1.75，语言负值按 1+v 换算）
+    const dimPct = field => {
+      const v = t[field === 'music_type' ? 'dc_type' : `dc_${field}`];
+      return typeof v === 'number' && Number.isFinite(v) ? Math.round((field === 'language' && v < 0 ? 1 + v : v) * 100) : null;
+    };
+    const dimTip = pct => pct == null ? null : `${pct}%`;
+    const dimTag = [['instrument', t.instrument], ['mood', t.mood], ['language', t.language], ['rhythm', t.rhythm]]
+      .filter(([, v]) => v)
+      .map(([dim, c]) => {
+        const name = dimLabel(dim, c);
+        const tip = dimTip(dimPct(dim));
+        return `<span class="tag tag-${dim}"${tip ? ` data-conf-tip="${esc(tip)}" aria-label="${esc(tip)}"` : ''}>${esc(name)}</span>`;
+      }).join('');
+    const status = t.manual_review ? '<span class="tag manual"><i class="dot"></i>人工已复核</span>'
+      : (t.uncertain ? '<span class="tag review"><i class="dot"></i>待复核</span>' : '<span class="tag ok"><i class="dot"></i>自动</span>');
+    const conf = Number(t.confidence || 0);
+    const confPct = Math.round(conf * 100);
+    const confCls = conf >= 0.85 ? 'conf-high' : (conf >= 0.6 ? 'conf-mid' : 'conf-low');
+    const confDetails = DIMS.map(d => {
+      const value = t[d.field === 'music_type' ? 'dc_type' : `dc_${d.field}`];
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return '';
+      }
+      const displayed = d.field === 'language' && value < 0 ? 1 + value : value;
+      return `${d.label} ${Math.round(displayed * 100)}%`;
+    }).filter(Boolean);
+    const confDetail = [`综合置信度 ${confPct}%`, ...confDetails].join('\n');
+    const confAttr = esc(confDetail).replace(/\n/g, '&#10;');
+    const confHtml = `<span class="conf ${confCls}" data-conf-tip="${confAttr}" aria-label="${confAttr}"><i></i><i></i><i></i><b>${confPct}</b></span>`;
+    const pathKey = `${t.md5 ? 'md5:' : 'file_id:'}${t.md5 || t.file_id}`;
+    const pathExpanded = expandedPaths.has(pathKey);
+    const shownIdx = pathExpanded ? t.paths.map((_, i) => i) : t.paths.slice(0, 2).map((_, i) => i);
+    const pathHtml = shownIdx.map(i => `<button type="button" class="path" data-copy-path="${esc(t.realPaths[i] || t.paths[i])}" title="${esc(t.paths[i])}" aria-label="${esc(t.paths[i])}，点击复制实际路径">${esc(t.paths[i])}</button>`).join('');
+    const moreHtml = t.paths.length > 2
+      ? `<button type="button" class="tag more-paths" data-path-toggle="${esc(pathKey)}" title="${pathExpanded ? '收起副本' : esc(t.paths.join('\n'))}">${pathExpanded ? '收起副本' : `+${t.paths.length - 2} 个副本`}</button>` : '';
+    const typeTip = dimTip(dimPct('music_type'));
+    const typeHtml = t.music_type
+      ? `<span class="tag tag-type"${typeTip ? ` data-conf-tip="${esc(typeTip)}" aria-label="${esc(typeTip)}"` : ''}>${esc(codeLabels[t.music_type] || t.music_type)}</span>`
+      : '<span class="muted">-</span>';
+    const key = t.md5 || t.file_id;      // 内容主键 md5，不作为列展示
+    const kind = t.md5 ? 'md5' : 'file_id';
+    // 彩符跳动（v1.54）：按曲目哈希取色与相位，逐行不同；--hop 为负延迟使动画从中段起始
+    const seed = (t.md5 || t.file_id || '0').charCodeAt(0) || 0;
+    const hop = (-((seed % 9) * 0.17)).toFixed(2);
+    const nc = NOTE_COLORS[seed % NOTE_COLORS.length];
+    const nc2 = NOTE_COLORS[(seed >> 3) % NOTE_COLORS.length];
+    // 名称区单击/双击（v1.77）：行携带曲目键与第一个副本真实路径；选中态按键在重建后恢复
+    const rowSelCls = selectedTrackKey === pathKey ? ' class="row-sel"' : '';
+    return `<tr${rowSelCls} data-track-key="${esc(pathKey)}" data-real-path="${esc(t.realPaths[0] || t.paths[0])}">
+      <td class="td-name"><b><span class="tname">${esc(baseName(t.paths[0]))}</span>${tagStateHtml(t)}</b>${pathHtml}${moreHtml}</td>
+      <td class="nowrap">${typeHtml}</td>
+      <td class="td-tags">${dimTag || '<span class="muted">-</span>'}</td>
+      <td class="nowrap">${confHtml}</td>
+      <td class="nowrap">${status}</td>
+      <td class="actions"><div class="acts"><button type="button" class="secondary audition" style="--hop:${hop}s;--nc:${nc};--nc2:${nc2}" data-audition="${esc(t.file_id || t.md5 || '')}" data-kind="${t.file_id ? 'file_id' : 'md5'}" aria-label="试听 ${esc(baseName(t.paths[0]))}">${icon('play', 14)}<span class="notes" aria-hidden="true">${icon('note', 10)}${icon('noteBeam', 12)}${icon('noteFlag', 9)}${icon('noteBeam', 11)}</span><span class="fly f1" aria-hidden="true">${icon('note', 9)}</span><span class="fly f2" aria-hidden="true">${icon('noteBeam', 10)}</span><span class="fly f3" aria-hidden="true">${icon('noteFlag', 8)}</span><span class="fly f4" aria-hidden="true">${icon('note', 10)}</span><span class="fly f5" aria-hidden="true">${icon('noteBeam', 9)}</span><span class="fly f6" aria-hidden="true">${icon('noteFlag', 11)}</span><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>试听</button><button class="secondary" data-lock="review" data-review="${esc(key)}" data-kind="${kind}">${icon('tag', 14)}改判</button><button class="danger" data-lock="delete" data-del="${esc(key)}" data-kind="${kind}">${icon('trash', 14)}删除</button></div></td></tr>`;
+  }).join('') ||
+    (allTracks.length ? `<tr><td colspan="6">${emptyState('无匹配曲目', '换个关键词试试')}</td></tr>`
+      : `<tr><td colspan="6">${emptyState('暂无曲目', '先设置音乐目录并扫描')}</td></tr>`);
+  renderPager(list.length);
+  if (wrap && st) { wrap.scrollTop = st.top; wrap.scrollLeft = st.left; }
+}
+function renderPager(total) {
+  const el = document.getElementById('tracksPager');
+  if (!total) { el.innerHTML = ''; return; }
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  el.innerHTML = `<span class="muted">共 ${nf.format(total)} 条 · 第 ${curPage} / ${pages} 页</span>
+    <button class="icon-btn" data-pg="prev" ${curPage <= 1 ? 'disabled' : ''} aria-label="上一页">${icon('chevL', 14)}</button>
+    <button class="icon-btn" data-pg="next" ${curPage >= pages ? 'disabled' : ''} aria-label="下一页">${icon('chevR', 14)}</button>`;
+}
+document.getElementById('tracksPager').addEventListener('click', e => {
+  const b = e.target.closest('button[data-pg]');
+  if (!b || b.disabled || searchLoading) return;
+  curPage += b.dataset.pg === 'next' ? 1 : -1;
+  renderTracksPage();
+  verifyCurrentPage();
+});
+/* ===== 标签框 / 分类框 chip 编辑器 + 服务端搜索（GUI规范.md §6.3 v1.62） =====
+   标签框：条件间全部 AND，chip 用「是/非」切换排除，`,` `;` 空格分隔符即时生成标签，文字不可改写，
+           空输入框退格进入选中态、再退格删除；无待完成文字时回车触发「搜索」。
+   分类框：连续键入「分类名 → 比较符（< = >；空格==、,=<、.=>）→ 数字(-100–100，满 3 位或超界自动完成)
+           → 分隔符完成」，点击已完成 chip 循环切换比较符（= → < → >）；退格/取消草稿见各事件。
+   两框与关键字之间 AND。点「搜索」提交后端 api/tracks/search 取库内最新结果（搜索结果模式）。 */
+const tagBox = document.getElementById('tagChipsBox');
+const tagInput = document.getElementById('tagSearchInput');
+const tagChipsEl = document.getElementById('tagChips');
+const tagSuggestEl = document.getElementById('tagSuggest');
+const catBox = document.getElementById('catChipsBox');
+const catInput = document.getElementById('catSearchInput');
+const catChipsEl = document.getElementById('catChips');
+const catSuggestEl = document.getElementById('catSuggest');
+const searchBtn = document.getElementById('searchBtn');
+const kwSearchInput = document.getElementById('trackSearch');
+const kwClearBtn = document.getElementById('kwClearBtn');
+const tagClearBtn = document.getElementById('tagClearBtn');
+const catClearBtn = document.getElementById('catClearBtn');
+// 各框清除按钮显隐（v1.70）：仅框内有内容时显示
+function refreshBoxClears() {
+  kwClearBtn.hidden = !trackSearch.trim();
+  tagClearBtn.hidden = !(tagConds.length || tagInput.value.trim());
+  catClearBtn.hidden = !(catConds.length || catDraft || catBuf.trim());
+}
+// 分类字段：type/instrument/mood/language/rhythm/confidence 分别对应 dc_* 与综合置信度
+const CAT_FIELDS = [
+  {field:'type', label:'类型'}, {field:'instrument', label:'乐器'}, {field:'mood', label:'情绪'},
+  {field:'language', label:'语言'}, {field:'rhythm', label:'节奏'}, {field:'confidence', label:'综合'}
+];
+const catLabel = field => (CAT_FIELDS.find(f => f.field === field) || {}).label || field;
+let tagSel = -1;          // 标签 chip 键盘选中态索引（首次退格仅选中，再次退格删除）
+let tagFirstSuggest = ''; // 当前建议面板的第一项（回车优先添加）
+
+function onSearchCondChange() {
+  // 结果模式下清空全部三框条件即退出结果模式（v1.70，「清除搜索」按钮已移除）
+  if (searchResults && !hasSearchConds()) { exitSearch(); return; }
+  curPage = 1;
+  renderTracksPage();
+  verifyCurrentPage();
+  refreshBoxClears();
+}
+
+/* ---- 关键字框：监听须在 kwSearchInput / kwClearBtn 声明之后注册（TDZ 会中断整个模块） ---- */
+kwSearchInput.addEventListener('input', e => {
+  trackSearch = e.target.value;
+  curPage = 1;
+  renderTracksPage();
+  verifyCurrentPage();
+  refreshBoxClears();
+});
+// 关键字框清除按钮：清空关键字并恢复全量过滤
+kwClearBtn.addEventListener('click', () => {
+  trackSearch = '';
+  kwSearchInput.value = '';
+  kwSearchInput.focus();
+  onSearchCondChange();
+});
+
+/* ---- 标签框 ---- */
+function addTagCond(name) {
+  name = String(name || '').trim();
+  if (!name) return false;
+  if (tagConds.some(c => c.name === name)) return false; // 同名同条件去重：静默跳过
+  tagConds.push({name, negate:false});
+  tagSel = -1;
+  renderTagChips();
+  onSearchCondChange();
+  return true;
+}
+function renderTagChips() {
+  if (tagSel >= tagConds.length) tagSel = -1;
+  tagChipsEl.innerHTML = tagConds.map((c, i) =>
+    `<span class="chip-tag${c.negate ? ' neg' : ''}${i === tagSel ? ' sel' : ''}">` +
+    `<button type="button" class="neg-btn" data-neg="${i}" aria-label="${c.negate ? '改为包含' : '改为排除'}标签 ${esc(c.name)}">${c.negate ? '非' : '是'}</button>` +
+    `<button type="button" class="chip-name" data-neg="${i}" aria-label="切换标签 ${esc(c.name)} 是/非">${esc(c.name)}</button>` +
+    `<button type="button" class="chip-x" data-del="${i}" aria-label="删除标签条件 ${esc(c.name)}">x</button></span>`
+  ).join('');
+  refreshBoxClears();
+}
+// 热标签统计：全部曲目按标签出现曲目数计数（客户端内存即可，无需后端）
+function tagHotCounts() {
+  const counts = new Map();
+  allTracks.forEach(t => {
+    DIMS.forEach(d => {
+      const code = t[d.field];
+      if (!code) return;
+      const n = dimLabel(d.field, code);
+      counts.set(n, (counts.get(n) || 0) + 1);
+    });
+    (t.other_genre || []).forEach(g => {
+      g = String(g).trim();
+      if (!g || isManagedOtherGenre(g)) return;
+      counts.set(g, (counts.get(g) || 0) + 1);
+    });
+  });
+  return counts;
+}
+// 计数人性化显示（v1.63/v1.66）：≥1 万显示「x.x 万」，悬停 title 附加精确值
+const nfCompact = n => n >= 10000 ? `${(n / 10000).toFixed(1).replace(/\.0$/, '')}万` : nf.format(n);
+// 占比 → 颜色层级（v1.66）：无数据最浅，占比越高文字越深（accent 混合比例递增）
+const sgLevel = cnt => !cnt ? 0 : (r => r <= .05 ? 1 : r <= .15 ? 2 : r <= .3 ? 3 : 4)(cnt / Math.max(1, allTracks.length));
+const sgCountTitle = cnt => !cnt ? '0 首'
+  : (cnt >= 10000 ? `${nfCompact(cnt)} 首（${nf.format(cnt)} 首）` : `${nf.format(cnt)} 首`);
+function renderTagSuggest(filter) {
+  const counts = tagHotCounts();
+  const groups = DIMS.map(d => ({label:d.label, items:[]}));
+  groups.push({label:'其它', items:[]});
+  DIMS.forEach((d, gi) => d.codes.forEach(c => {
+    const n = dimLabel(d.field, c);
+    groups[gi].items.push([n, counts.get(n) || 0]);
+  }));
+  const seen = new Set(DIMS.flatMap(d => d.codes.map(c => dimLabel(d.field, c))));
+  counts.forEach((cnt, n) => { if (!seen.has(n)) groups[5].items.push([n, cnt]); });
+  const low = String(filter || '').toLowerCase();
+  tagFirstSuggest = '';
+  tagSuggestEl.innerHTML = groups.map(g => {
+    let items = g.items.filter(([n]) => !low || n.toLowerCase().includes(low));
+    if (!items.length) return '';
+    items.sort((a, b) => b[1] - a[1]);
+    return `<div class="sg-group"><span class="sg-label">${esc(g.label)}</span>` +
+      items.map(([n, cnt]) => `<button type="button" class="sg-item sg-l${sgLevel(cnt)}" data-tag="${esc(n)}" title="${esc(n)} · ${sgCountTitle(cnt)}">${esc(n)}</button>`).join('') +
+      `</div>`;
+  }).join('') || '<div class="sg-empty">无匹配标签，输入名称后回车添加</div>';
+  const first = tagSuggestEl.querySelector('button[data-tag]');
+  if (first) tagFirstSuggest = first.dataset.tag;
+}
+// 分隔符即时生成标签（与改判「其它」编辑器一致）：, ， ; ； 空格分隔，保留未完成余文
+const TAG_SEPARATORS = /[,，;；\s]+/;
+function commitTagInput() {
+  if (!TAG_SEPARATORS.test(tagInput.value)) return false;
+  const parts = tagInput.value.split(TAG_SEPARATORS);
+  const rest = (parts.pop() || '').trim();
+  let changed = false;
+  parts.forEach(p => { if (addTagCond(p)) changed = true; });
+  tagInput.value = rest;
+  if (changed) renderTagSuggest('');
+  return changed;
+}
+tagInput.addEventListener('focus', () => {
+  renderTagSuggest(tagInput.value.trim());
+  tagSuggestEl.hidden = false;
+  tagBox.classList.add('open');
+});
+tagInput.addEventListener('input', () => {
+  commitTagInput();
+  renderTagSuggest(tagInput.value.trim());
+  tagSuggestEl.hidden = false;
+  refreshBoxClears();
+});
+tagInput.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (tagInput.value.trim()) { // 有待完成文字：提交为标签
+      addTagCond(tagInput.value.trim());
+      tagInput.value = '';
+      renderTagSuggest('');
+      return;
+    }
+    searchBtn.click(); // 无待完成输入：回车等同点「搜索」
+    return;
+  }
+  if (e.key === 'Escape') { tagSel = -1; renderTagChips(); return; } // v1.74：仅清选中态，不收起建议面板
+  if (e.key === 'Backspace' && !tagInput.value) {
+    e.preventDefault();
+    if (tagSel >= 0) {
+      tagConds.splice(tagSel, 1);
+      tagSel = -1;
+      renderTagChips();
+      onSearchCondChange();
+    } else if (tagConds.length) {
+      tagSel = tagConds.length - 1; // 首次退格仅选中（不可改写），再次退格删除
+      renderTagChips();
+    }
+  }
+});
+tagInput.addEventListener('blur', () => {
+  commitTagInput(); // 失焦前提交余文中的完整标签（如有分隔符）
+  if (tagInput.value.trim()) { addTagCond(tagInput.value.trim()); tagInput.value = ''; }
+  tagSuggestEl.hidden = true;
+  tagBox.classList.remove('open');
+  if (tagSel >= 0) { tagSel = -1; renderTagChips(); }
+});
+// 建议面板与 chip 用 mousedown 阻止失焦，保证输入框保持焦点、面板可连续点选
+tagBox.addEventListener('mousedown', e => {
+  if (e.target !== tagInput) e.preventDefault();
+});
+tagBox.addEventListener('click', e => {
+  const sug = e.target.closest('button[data-tag]');
+  if (sug) {
+    addTagCond(sug.dataset.tag);
+    tagInput.value = '';
+    renderTagSuggest('');
+    tagInput.focus();
+    return;
+  }
+  const neg = e.target.closest('button[data-neg]');
+  if (neg) {
+    const c = tagConds[Number(neg.dataset.neg)];
+    if (c) { c.negate = !c.negate; renderTagChips(); onSearchCondChange(); }
+    return;
+  }
+  const del = e.target.closest('button[data-del]');
+  if (del) {
+    tagConds.splice(Number(del.dataset.del), 1);
+    tagSel = -1;
+    renderTagChips();
+    onSearchCondChange();
+  }
+});
+
+/* ---- 分类框 ---- */
+// catConds：已完成条件 [{field, op:'>'|'<'|'=', value:number}]；catDraft：唯一待输入草稿
+// 输入为连续键入（v1.71）：分类名 → 比较符 → 数字 → 分隔符完成。
+// 比较符：`<` `=` `>` 直输；`,`=`>`、`.`=`<`、空格=`=`；全角 `，`=`>`、`。`/`《`=`<`、`》`=`>`（按符号形状）；
+// 无比较符时首按空格=`=`，已有比较符时按空格顺序循环（= → < → > → =）；
+// 数字 -100–100，满 3 位或超 ±100 自动完成；数值后按 空格/回车/`,`/`.`/全角标点 均完成；
+// 无草稿时键入比较符字符：按已输入文字匹配分类名并转入草稿（无需回车）。
+let catDraft = null;
+let catBuf = ''; // 输入缓冲：无草稿时为分类名文字，有草稿时为「比较符+数字」（比较符统一存规范形 < = >）
+const CAT_OP_CYCLE = {'=':'<', '<':'>', '>':'='}; // 点击已完成 chip 循环切换：= → < → > → =
+const OP_ALIAS = {'>':'>', '<':'<', '=':'=', ',':'>', '.':'<', '，':'>', '。':'<', '《':'<', '》':'>'};
+function matchCatField(text) {
+  return CAT_FIELDS.find(f => f.label === text || f.field === text) ||
+    (CAT_FIELDS.filter(f => f.label.startsWith(text)).length === 1
+      ? CAT_FIELDS.find(f => f.label.startsWith(text)) : null);
+}
+function catParse(buf) {
+  // 解析「比较符 + 可选负号 + 数字」；数字部分为空表示尚未输入数值
+  let i = 0;
+  let op = catDraft ? catDraft.op : '>';
+  let hasOp = false;
+  const a = OP_ALIAS[buf[0]];
+  if (a) { op = a; hasOp = true; i = 1; }
+  let sign = 1;
+  if (buf[i] === '-') { sign = -1; i++; }
+  const digits = buf.slice(i);
+  if (!/^\d*$/.test(digits)) return null;
+  return {op, hasOp, value: digits === '' ? null : sign * Number(digits), digits};
+}
+function startCatDraft(field) {
+  // v1.76：重复点选建议即新草稿，不携带已有条件的比较符与数值（携带旧值会导致新数字被当作越界丢弃）
+  catDraft = {field, op: '>', value: null};
+  catBuf = catDraft.op;
+  catInput.value = catBuf;
+  renderCatChips();
+  catInput.focus();
+}
+function finalizeCatDraft() {
+  if (!catDraft || catDraft.value == null) return false;
+  catConds.push({field: catDraft.field, op: catDraft.op, value: catDraft.value}); // v1.76：同分类允许多条（如 综合>1 综合<99 区间），不再覆盖
+  catDraft = null;
+  catBuf = '';
+  catInput.value = '';
+  renderCatChips();
+  renderCatSuggest();
+  onSearchCondChange();
+  return true;
+}
+function cancelCatDraft() {
+  catDraft = null;
+  catBuf = '';
+  catInput.value = '';
+  renderCatChips();
+  onSearchCondChange();
+}
+function catHandleChar(k) { // 草稿态字符统一入口（keydown 与 IME input 共用）；返回是否已消费
+  const p = catParse(catBuf);
+  if (!p) return false;
+  if (k === '-') {
+    if (p.digits !== '' || catBuf.includes('-')) return false;
+    catBuf += '-';
+    return true;
+  }
+  if (/^[0-9]$/.test(k)) {
+    const cand = catBuf + k;
+    const q = catParse(cand);
+    if (!q) return false;
+    if (q.value != null && (q.value > 100 || q.value < -100)) { finalizeCatDraft(); return true; } // 超出 ±100 即完成（忽略该数字）
+    if (q.digits.length >= 3) { // 满 3 位自动完成
+      catBuf = cand;
+      catDraft.op = q.op;
+      catDraft.value = q.value;
+      catInput.value = catBuf;
+      finalizeCatDraft();
+      return true;
+    }
+    catBuf = cand;
+    catDraft.op = q.op;
+    catDraft.value = q.value;
+    return true;
+  }
+  const alias = OP_ALIAS[k];
+  if (alias) {
+    if (p.digits !== '') { finalizeCatDraft(); return true; } // 数值后键入比较符字符视为完成
+    catDraft.op = alias;
+    catBuf = alias;
+    return true;
+  }
+  if (k === ' ') {
+    if (p.digits !== '') { finalizeCatDraft(); return true; } // 数值后空格完成
+    if (!p.hasOp) { catDraft.op = '='; catBuf = '='; } // 无比较符：空格代表 =
+    else { catDraft.op = CAT_OP_CYCLE[catDraft.op] || '='; catBuf = catDraft.op; } // 已有比较符：顺序循环
+    return true;
+  }
+  return false;
+}
+function renderCatChips() {
+  const items = catConds.map((c, i) => {
+    const text = `${catLabel(c.field)} ${c.op} ${c.value}`;
+    const opCls = c.op === '<' ? 'op-lt' : c.op === '=' ? 'op-eq' : 'op-gt'; // 比较符着色：> 蓝 / < 橙 / = 绿
+    return `<span class="chip-tag cat ${opCls}">` +
+      `<button type="button" class="chip-name cat-edit" data-cyc="${i}" title="点击切换比较符（= → < → >）" aria-label="切换分类条件 ${esc(text)} 的比较符">${esc(text)}</button>` +
+      `<button type="button" class="chip-x" data-cdel="${i}" aria-label="删除分类条件 ${esc(text)}">x</button></span>`;
+  });
+  if (catDraft) {
+    const text = catDraft.value == null ? `${catLabel(catDraft.field)} ${catDraft.op}` : `${catLabel(catDraft.field)} ${catDraft.op} ${catDraft.value}`;
+    items.push(`<span class="chip-tag cat draft"><span class="chip-name">${esc(text)}</span>` +
+      `<button type="button" class="chip-x" data-cdel="draft" aria-label="取消分类条件 ${esc(text)}">x</button></span>`);
+  }
+  catChipsEl.innerHTML = items.join('');
+  refreshBoxClears();
+}
+function renderCatSuggest() {
+  // v1.74：条目只显示分类名，不回显草稿/已存条件的比较符与数值（该信息由 chip 承担）
+  catSuggestEl.innerHTML = CAT_FIELDS.map(f =>
+    `<button type="button" class="sg-item" data-cat="${f.field}">${f.label}</button>`
+  ).join('');
+}
+catInput.addEventListener('focus', () => { renderCatSuggest(); catSuggestEl.hidden = false; catBox.classList.add('open'); });
+catInput.addEventListener('input', () => {
+  const v = catInput.value;
+  if (catDraft) {
+    // 草稿态：新增字符逐个走统一入口（IME 全角标点等经 input 事件进入）
+    if (v.length > catBuf.length && v.startsWith(catBuf)) {
+      for (const ch of v.slice(catBuf.length)) catHandleChar(ch);
+    }
+    catInput.value = catBuf;
+    renderCatChips();
+    refreshBoxClears();
+    return;
+  }
+  catBuf = v; // 无草稿时自由输入分类名
+  refreshBoxClears();
+});
+catInput.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  const k = e.key;
+  if (k === 'Enter') {
+    e.preventDefault();
+    if (catDraft) { finalizeCatDraft(); return; } // 完成输入
+    const text = catBuf.trim();
+    if (text) {
+      const hit = matchCatField(text);
+      if (hit) { startCatDraft(hit.field); renderCatSuggest(); }
+      else toast('未匹配到分类名，请从建议面板点选', 'info');
+      return;
+    }
+    searchBtn.click(); // 无待完成输入：回车等同点「搜索」
+    return;
+  }
+  if (k === 'Escape') { /* v1.74：Esc 不再收起建议面板，聚焦期间面板常显 */ return; }
+  if (k === 'Backspace') {
+    e.preventDefault();
+    if (!catBuf) {
+      if (catDraft) cancelCatDraft(); // 草稿态空缓冲退格取消草稿
+      else if (catConds.length) { // 无草稿空缓冲退格删除最后一枚已完成 chip
+        catConds.pop();
+        renderCatChips();
+        onSearchCondChange();
+      }
+      return;
+    }
+    catBuf = catBuf.slice(0, -1);
+    if (catDraft) {
+      const p = catParse(catBuf);
+      catDraft.op = p.op;
+      catDraft.value = p.value;
+    }
+    catInput.value = catBuf;
+    renderCatChips();
+    return;
+  }
+  if (k.length !== 1 || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (catDraft) {
+    if (catHandleChar(k)) { // 比较符/数字/分隔符统一处理
+      e.preventDefault();
+      catInput.value = catBuf;
+      renderCatChips();
+    }
+    return;
+  }
+  // 无草稿（v1.71）：键入比较符字符 → 按已输入文字匹配分类名并转入草稿
+  if (!OP_ALIAS[k] && k !== ' ') return;
+  const text = catBuf.trim();
+  if (!text) return;
+  const hit = matchCatField(text);
+  if (!hit) { toast('未匹配到分类名，请从建议面板点选', 'info'); return; }
+  e.preventDefault();
+  startCatDraft(hit.field);
+  catBuf = ''; // 名称已转入草稿，缓冲只留比较符
+  catHandleChar(k);
+  catInput.value = catBuf;
+  renderCatChips();
+});
+catInput.addEventListener('blur', () => {
+  catSuggestEl.hidden = true;
+  catBox.classList.remove('open');
+  if (catDraft) {
+    if (catDraft.value != null) finalizeCatDraft(); // 失焦时完成已有数值的草稿
+    else cancelCatDraft(); // 仅比较符未输数值：取消草稿
+  }
+});
+catBox.addEventListener('mousedown', e => {
+  if (e.target !== catInput) e.preventDefault();
+});
+catBox.addEventListener('click', e => {
+  const sug = e.target.closest('button[data-cat]');
+  if (sug) {
+    startCatDraft(sug.dataset.cat); // v1.76：始终生成新草稿（同分类可多条，改写用 x 删除后重输）
+    // v1.74：点选后输入框未失焦，建议面板保持展开（聚焦期间常显）
+    catInput.focus();
+    return;
+  }
+  const del = e.target.closest('button[data-cdel]');
+  if (del) {
+    if (del.dataset.cdel === 'draft') cancelCatDraft();
+    else {
+      catConds.splice(Number(del.dataset.cdel), 1);
+      renderCatChips();
+      renderCatSuggest();
+      onSearchCondChange();
+    }
+    return;
+  }
+  const cyc = e.target.closest('button[data-cyc]');
+  if (cyc) {
+    const c = catConds[Number(cyc.dataset.cyc)];
+    if (c) {
+      c.op = CAT_OP_CYCLE[c.op] || '='; // = → < → > → =
+      renderCatChips();
+      renderCatSuggest();
+      onSearchCondChange();
+    }
+  }
+});
+
+/* ---- 各框清除按钮（v1.70，替代「清除搜索」）---- */
+tagClearBtn.addEventListener('click', () => {
+  tagConds = [];
+  tagSel = -1;
+  tagInput.value = '';
+  renderTagChips(); // 内部触发 refreshBoxClears
+  onSearchCondChange();
+  tagInput.focus();
+});
+catClearBtn.addEventListener('click', () => {
+  catConds = [];
+  catDraft = null;
+  catBuf = '';
+  catInput.value = '';
+  renderCatChips();
+  onSearchCondChange();
+  catInput.focus();
+});
+
+/* ---- 服务端搜索与结果模式 ---- */
+function exitSearch() {
+  searchResults = null;
+  curPage = 1;
+  renderTracksPage();
+  verifyCurrentPage();
+  refreshBoxClears();
+}
+searchBtn.addEventListener('click', async () => {
+  if (searchLoading) return;
+  const body = {
+    keyword: trackSearch.trim(),
+    tags: tagConds.map(c => ({name: c.name, negate: !!c.negate})),
+    categories: catConds.map(c => ({field: c.field, op: c.op, value: c.value}))
+  };
+  // 无任何条件时等同清除搜索，回到全量列表
+  if (!body.keyword && !body.tags.length && !body.categories.length) { exitSearch(); return; }
+  searchLoading = true;
+  setBtnLoading(searchBtn, '搜索中…');
+  document.getElementById('tracks').innerHTML =
+    `<tr><td colspan="6"><div class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></td></tr>`;
+  document.getElementById('tracksPager').innerHTML = '';
+  try {
+    const resp = await postJSON('api/tracks/search', body);
+    searchResults = mergeTracks(resp.tracks || [], resp.files || []);
+    curPage = 1;
+    renderTracksPage();
+    verifyCurrentPage();
+    toast(`搜索完成：匹配 ${nf.format(searchResults.length)} 首`, 'success');
+  } catch (err) {
+    toast('搜索失败：' + err.message, 'error');
+  } finally {
+    searchLoading = false;
+    clearBtnLoading(searchBtn);
+  }
+});
+
+let _verifyTimer = null;
+// 按需校验当前页曲目的真实标签状态：仅曲目页可见时触发，把当前页 file_id 发给后端，
+// 后端只对文件 mtime 与记录不一致的曲目读文件比对；结果写入 tagOverrides，状态变化时重绘，悬停时仅记录待重绘。
+async function verifyCurrentPage() {
+  const page = document.getElementById('page-tracks');
+  if (!page || page.classList.contains('hidden')) return;
+  const start = (curPage - 1) * pageSize;
+  const ids = displayBase().slice(start, start + pageSize).map(t => t.file_id).filter(Boolean);
+  if (!ids.length) return;
+  try {
+    const resp = await postJSON('api/tracks/verify', { ids });
+    const results = (resp && resp.results) || {};
+    let hasChecking = false;
+    let overridesChanged = false;
+    ids.forEach(id => {
+      const v = results[id];
+      if (v === 'checking') hasChecking = true;
+      if (v === null || v === undefined) {
+        if (Object.prototype.hasOwnProperty.call(tagOverrides, id)) {
+          delete tagOverrides[id];
+          overridesChanged = true;
+        }
+      } else if (tagOverrides[id] !== v) {
+        tagOverrides[id] = v;
+        overridesChanged = true;
+      }
+    });
+    if (overridesChanged) {
+      if (reviewHoverBtn) pendingVerifyRender = true;
+      else { pendingVerifyRender = false; renderTracksPage(); }
+    }
+    // 有“检查中”时 1 秒后再拉一次，尽快拿到结论，不必等下个分档轮询
+    if (hasChecking) {
+      clearTimeout(_verifyTimer);
+      _verifyTimer = setTimeout(() => verifyCurrentPage(), 1000);
+    }
+  } catch (e) {
+    // 校验失败不打断主流程；状态点回落旧逻辑，下个轮询自动重试
+  }
+}
+
+// 旧曲目的 other_genre 为 null 时先读文件，不能把“尚未读取”当成空数组保存。
+async function ensureOtherGenre(track, ident) {
+  if (Array.isArray(track.other_genre)) return track.other_genre;
+  if (!track._otherGenrePromise) {
+    track._otherGenrePromise = postJSON('api/track/genre', ident).then(resp => {
+      if (!resp || !Array.isArray(resp.other_genre)) throw new Error('未读取到其它标签');
+      track.other_genre = resp.other_genre;
+      return track.other_genre;
+    }).finally(() => { delete track._otherGenrePromise; });
+  }
+  return track._otherGenrePromise;
+}
+
+// 改判弹窗：芯片点选分类；“其它”使用可增删的标签输入框。
+async function openReviewModal(track, ident) {
+  try { await ensureOtherGenre(track, ident); }
+  catch (err) { toast('读取其它标签失败：' + err.message, 'error'); return null; }
+  return new Promise(resolve => {
+    const cur = {music_type: track.music_type || '', instrument: track.instrument || '', mood: track.mood || '',
+      language: track.language || '', rhythm: track.rhythm || ''};
+    const otherGenre = [...new Set(track.other_genre.map(v => String(v).trim())
+      .filter(v => v && !isManagedOtherGenre(v)))];
+    // 各维度置信度与乐器候选用于辅助判断，缺失时不展示
+    const candidates = parseJSONObject(track.candidates);
+    const instTop = Array.isArray(candidates.instrument_top3) ? candidates.instrument_top3 : [];
+    const reviewedTrack = Number(track.manual_review) === 1;
+    const confOf = field => {
+      if (reviewedTrack) return '';
+      const value = Number(track[field === 'music_type' ? 'dc_type' : `dc_${field}`]);
+      return Number.isFinite(value) && value > 0 ? `<span class="dim-conf">${Math.round(value * 100)}%</span>` : '';
+    };
+    const ov = document.createElement('div');
+    ov.className = 'modal-overlay modal-top';
+    ov.innerHTML = `<div class="modal" role="dialog" aria-modal="true" style="width:min(560px,100%)">
+      <div class="m-head">
+        <h3>人工改判</h3>
+        <div class="m-head-actions">
+          <button type="button" class="btn-ghost m-cancel">取消</button>
+          <button type="button" class="primary m-ok">保存改判</button>
+        </div>
+      </div>
+      <p class="muted" style="font-size:12.5px;margin:0 0 14px;word-break:break-all">${esc(baseName(track.paths[0]))}</p>
+      ${DIMS.map(d => `<div class="dim-row"><span class="dim-label">${d.label}</span>${confOf(d.field)}
+        <div class="btn-group wrap" data-field="${d.field}">
+          ${d.codes.map(c => `<button type="button" data-v="${c}"${cur[d.field] === c ? ' class="active"' : ''}>${esc(dimLabel(d.field, c))}</button>`).join('')}
+        </div></div>`).join('')}
+      ${!reviewedTrack && instTop.length ? `<p class="dim-candidates">乐器候选：${instTop.map(c =>
+        `${esc(dimLabel('instrument', c.code))} ${Math.round(Number(c.confidence || 0) * 100)}%`).join('、')}</p>` : ''}
+      <div class="dim-row dim-other"><span class="dim-label">其它</span>
+        <div class="other-editor" title="程序管理标签请通过上方分类维护">
+          <span class="other-tags"></span><input class="other-input" placeholder="输入标签，回车或逗号、分号分隔" aria-label="添加其它标签">
+        </div>
+      </div>
+      <p class="helper">纯音乐不可设置语言；切换为有声音乐后可重新选择。点选即确认对应标签，未点选的维度维持现状。其它标签会按当前列表完整保存；输入后按回车、逗号或分号生成标签，点击标签后的 x 删除；输入框为空时按退格键编辑最后一个标签，继续按退格逐字删除。</p>
+    </div>`;
+    const typeGroup = ov.querySelector('[data-field="music_type"]');
+    const languageGroup = ov.querySelector('[data-field="language"]');
+    const syncLanguage = () => {
+      const selected = typeGroup.querySelector('button.active');
+      const disabled = !!selected && selected.dataset.v === 'instrumental';
+      languageGroup.querySelectorAll('button').forEach(b => {
+        b.disabled = disabled;
+        if (disabled) b.classList.remove('active');
+      });
+    };
+    ov.querySelectorAll('.btn-group').forEach(g => {
+      g.addEventListener('click', e => {
+        const b = e.target.closest('button[data-v]');
+        if (!b || b.disabled) return;
+        g.querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+        if (g.dataset.field === 'music_type') syncLanguage();
+      });
+    });
+    syncLanguage();
+
+    const otherEditor = ov.querySelector('.other-editor');
+    const otherInput = ov.querySelector('.other-input');
+    const renderOther = () => {
+      ov.querySelector('.other-tags').innerHTML = otherGenre.map((value, index) =>
+        `<span class="other-tag">${esc(value)}<button type="button" data-other="${index}" aria-label="删除标签 ${esc(value)}">x</button></span>`).join('');
+    };
+    const addOther = value => {
+      value = String(value || '').trim();
+      if (!value) return;
+      if (isManagedOtherGenre(value)) {
+        toast(`「${value}」属于程序管理标签，请在上方选择`, 'warn');
+        return;
+      }
+      if (!otherGenre.includes(value)) otherGenre.push(value);
+    };
+    // 非最终提交保留最后一个分隔符后的未完成文字；回车和保存会提交全部内容。
+    const commitOtherInput = final => {
+      const parts = otherInput.value.split(/[,，;；]+/);
+      const remainder = final ? '' : parts.pop();
+      parts.forEach(addOther);
+      otherInput.value = remainder;
+      renderOther();
+    };
+    otherInput.addEventListener('input', () => {
+      if (/[,，;；]/.test(otherInput.value)) commitOtherInput(false);
+    });
+    otherInput.addEventListener('keydown', e => {
+      // 空输入框首次退格只把最后的标签移回编辑，后续退格由输入框逐字删除。
+      if (e.key === 'Backspace' && !e.isComposing && otherInput.value === '' && otherGenre.length) {
+        e.preventDefault();
+        otherInput.value = otherGenre.pop();
+        renderOther();
+        otherInput.setSelectionRange(otherInput.value.length, otherInput.value.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        commitOtherInput(true);
+      }
+    });
+    otherEditor.addEventListener('click', e => {
+      const btn = e.target.closest('button[data-other]');
+      if (btn) {
+        otherGenre.splice(Number(btn.dataset.other), 1);
+        renderOther();
+      }
+      otherInput.focus();
+    });
+    renderOther();
+
+    const onKey = e => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    };
+    const close = () => { document.removeEventListener('keydown', onKey, true); ov.remove(); resolve(null); };
+    ov.querySelector('.m-cancel').addEventListener('click', close);
+    ov.addEventListener('mousedown', e => { if (e.target === ov) close(); });
+    document.addEventListener('keydown', onKey, true);
+    ov.querySelector('.m-ok').addEventListener('click', async () => {
+      commitOtherInput(true); // 保存尚未按回车或分隔符的输入
+      const labels = {};
+      ov.querySelectorAll('.btn-group').forEach(g => {
+        const v = g.querySelector('button.active');
+        if (v && v.dataset.v) labels[g.dataset.field] = v.dataset.v;
+      });
+      const okBtn = ov.querySelector('.m-ok');
+      setBtnLoading(okBtn, '保存中…');
+      try {
+        const resp = await postJSON('api/review', {...ident, labels, other_genre: otherGenre});
+        if (resp && resp.tag_error) toast('人工改判已保存，但标签写入失败：' + resp.tag_error, 'warn');
+        else toast('人工改判已保存', 'success');
+        armLockTimer(); // 改判属于有效操作，重置自动锁定计时
+        document.removeEventListener('keydown', onKey, true);
+        ov.remove(); resolve(true);
+        loadData().catch(() => {});
+      } catch (err) { toast(err.message, 'error'); clearBtnLoading(okBtn); }
+    });
+    document.body.appendChild(ov);
+    ov.querySelector('.m-cancel').focus();
+  });
+}
+
+/* ===== 曲目页：试听弹窗（v1.46） =====
+   只读本地流式试听，供改判前听感复核：打开即播放，空格播放/暂停，
+   ←/→ 后退/前进 5 秒，点击或拖动进度条跳转；关闭即暂停并销毁 <audio>。
+   续播（v1.56）：关闭时保留播放位置（会话级内存记忆），同一首再次打开
+   从上次位置继续；自然播完或出错即清除记忆，重听开头拖进度条回 0。
+   记忆精度毫秒级（v1.59）：暂停与关闭时直接记录实时位置，不依赖 timeupdate。 */
+// 会话级播放位置记忆（v1.56）：仅存内存，刷新页面即清空，不持久化、不写设置
+const audPositions = new Map();
+const fmtAudTime = sec => {
+  if (!Number.isFinite(sec) || sec < 0) return '-:--';
+  const m = Math.floor(sec / 60), s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+};
+function openAuditionModal(id, kind, srcBtn) {
+  const track = allTracks.find(t => (t.file_id || t.md5) === id);
+  const name = track ? baseName(track.paths[0]) : id;
+  const prev = document.activeElement;
+  const ov = document.createElement('div');
+  ov.className = 'modal-overlay modal-top';
+  ov.innerHTML = `<div class="modal aud-modal" role="dialog" aria-modal="true">
+    <div class="m-head">
+      <h3>试听</h3>
+      <button type="button" class="btn-ghost m-cancel">关闭</button>
+    </div>
+    <p class="aud-name">${esc(name)}</p>
+    <div class="aud-player">
+      <button type="button" class="aud-toggle" aria-label="播放/暂停"><span class="aud-ring" aria-hidden="true"><i>${icon('note', 10)}</i><i>${icon('noteBeam', 11)}</i><i>${icon('noteFlag', 9)}</i><i>${icon('note', 10)}</i><i>${icon('noteBeam', 9)}</i><i>${icon('noteFlag', 11)}</i></span><span class="aud-ico" aria-hidden="true">${icon('pause', 18)}</span></button>
+      <div class="aud-bar" role="slider" aria-label="播放进度" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" tabindex="-1">
+        <i class="aud-fill"></i>
+      </div>
+      <span class="aud-time">-:-- / -:--</span>
+    </div>
+    <p class="aud-error" hidden></p>
+    <audio class="aud-audio" preload="metadata"></audio>
+    <p class="helper">空格 播放/暂停 · ← / → 后退/前进 5 秒 · 点击或拖动进度条跳转</p>
+  </div>`;
+  document.body.appendChild(ov);
+  // 弹窗打开冻结（v1.55）：行内试听按钮全部音符冻结，关闭弹窗时恢复
+  if (srcBtn) srcBtn.classList.add('aud-open');
+  const audio = ov.querySelector('audio');
+  const toggleBtn = ov.querySelector('.aud-toggle');
+  const bar = ov.querySelector('.aud-bar');
+  const fill = ov.querySelector('.aud-fill');
+  const timeEl = ov.querySelector('.aud-time');
+  const errEl = ov.querySelector('.aud-error');
+  const src = `api/track/audio?${kind === 'md5' ? 'md5' : 'file_id'}=${encodeURIComponent(id)}`;
+  const audKey = `${kind}:${id}`; // v1.56 续播位置记忆的键
+  let closed = false;
+
+  // 进度同步（v1.53）：seek 防抖与提交期间（pendingSeek/seekLock）挂起事件回传，
+  // 避免 timeupdate 携带旧位置把乐观预览拉回（进度条回退、闪烁）。
+  // 播放/暂停图标与均衡器动画只随 play/pause/ended 更新，不随高频事件重建 SVG。
+  let seekTimer = 0, pendingSeek = -1, seekLock = false;
+  const syncPlayer = () => {
+    if (closed || pendingSeek >= 0 || seekLock) return;
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+    const pct = dur > 0 ? Math.min(100, cur / dur * 100) : 0;
+    fill.style.width = pct + '%';
+    timeEl.textContent = `${fmtAudTime(cur)} / ${fmtAudTime(dur)}`;
+    bar.setAttribute('aria-valuemax', String(Math.floor(dur)));
+    bar.setAttribute('aria-valuenow', String(Math.floor(cur)));
+  };
+  const syncPlayState = () => {
+    if (closed) return;
+    const playing = !audio.paused && !audio.ended && !audio.error;
+    // 弹窗播放按钮（v1.57）：中央播放/暂停图标随状态切换；周围一圈音符播放时跳动、暂停/结束/出错静止（.on）
+    toggleBtn.querySelector('.aud-ico').innerHTML = icon(playing ? 'pause' : 'play', 18);
+    toggleBtn.classList.toggle('on', playing);
+    // 播放中态（v1.51）：驱动曲目行「试听」按钮的均衡器动画；暂停/结束/出错即恢复
+    if (srcBtn) srcBtn.classList.toggle('playing', playing);
+  };
+  const fail = msg => {
+    if (closed) return;
+    errEl.textContent = msg;
+    errEl.hidden = false;
+    audPositions.delete(audKey); // v1.56 播放失败清除位置记忆，下次从头播
+    if (srcBtn) srcBtn.classList.remove('playing');
+    pendingSeek = -1;
+    seekLock = false;
+    syncPlayer();
+    syncPlayState();
+  };
+  const toggle = () => {
+    if (audio.paused) audio.play().catch(() => {});
+    else audio.pause();
+  };
+  // seek 防抖（v1.48）：拖动与连按期间只做位置预览，停顿 150ms 后才提交一次
+  // currentTime。目标位置通常不在已缓冲范围内，每次 seek 都是一次 HTTP Range
+  // 请求并中断播放；合并后一次点击只发一个请求，避免声音反复中断颤抖。
+  const commitSeek = () => {
+    seekTimer = 0;
+    if (pendingSeek < 0 || closed) return;
+    const target = pendingSeek;
+    // 目标与当前位置几乎相同时无需 seek，直接回读真实位置，避免守卫无法解除
+    if (Math.abs(target - audio.currentTime) < 0.05) { pendingSeek = -1; syncPlayer(); return; }
+    // pendingSeek 保留为目标值直到 seeked 到达：←/→ 连按在 seek 生效前仍以上次目标为基准，不回退
+    seekLock = true;
+    audio.currentTime = target;
+  };
+  const scheduleSeek = sec => {
+    pendingSeek = sec;
+    if (!seekTimer) seekTimer = setTimeout(commitSeek, 150);
+  };
+  const renderScrub = ratio => {
+    const dur = Number.isFinite(audio.duration) ? audio.duration : 0;
+    if (dur <= 0) return;
+    fill.style.width = ratio * 100 + '%';
+    timeEl.textContent = `${fmtAudTime(ratio * dur)} / ${fmtAudTime(dur)}`;
+  };
+  const scrubRatio = e => {
+    const rect = bar.getBoundingClientRect();
+    return Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  };
+  const nudgeSeek = delta => {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    const base = pendingSeek >= 0 ? pendingSeek : audio.currentTime;
+    const target = Math.min(audio.duration, Math.max(0, base + delta));
+    renderScrub(target / audio.duration);
+    scheduleSeek(target);
+  };
+  audio.addEventListener('timeupdate', syncPlayer);
+  // 位置记忆（v1.56/v1.57）：毫秒精度（3 位小数）记录播放位置；
+  // timeupdate 周期写入之外，暂停与关闭时直接记录实时位置，
+  // 消除关闭瞬间最多约 250ms 的位置陈旧度（v1.59）
+  const audRemember = () => {
+    if (closed || audio.currentTime <= 0) return;
+    audPositions.set(audKey, Math.round(audio.currentTime * 1000) / 1000);
+  };
+  audio.addEventListener('timeupdate', audRemember);
+  audio.addEventListener('seeked', () => { seekLock = false; pendingSeek = -1; syncPlayer(); });
+  audio.addEventListener('loadedmetadata', syncPlayer);
+  audio.addEventListener('durationchange', syncPlayer);
+  audio.addEventListener('play', () => { syncPlayState(); syncPlayer(); });
+  audio.addEventListener('pause', () => { audRemember(); syncPlayState(); syncPlayer(); });
+  audio.addEventListener('ended', () => { audPositions.delete(audKey); syncPlayState(); syncPlayer(); });
+  audio.addEventListener('error', () => fail('无法播放：浏览器不支持该音频格式（如 WMA），或文件不可读/已删除。可在播放器中打开确认。'));
+  toggleBtn.addEventListener('click', toggle);
+  let scrubbing = false;
+  const previewScrub = e => {
+    const ratio = scrubRatio(e);
+    pendingSeek = ratio * audio.duration; // 预览目标挂入守卫，拖动期间 timeupdate 不覆盖
+    renderScrub(ratio);
+  };
+  bar.addEventListener('pointerdown', e => {
+    if (!Number.isFinite(audio.duration) || audio.duration <= 0) return;
+    e.preventDefault();
+    try { bar.setPointerCapture(e.pointerId); } catch (err) {}
+    scrubbing = true;
+    bar.classList.add('scrubbing'); // 拖动期间关闭填充过渡，预览即时跟手
+    previewScrub(e); // 拖动中仅预览，不触发 seek
+  });
+  bar.addEventListener('pointermove', e => {
+    if (scrubbing) previewScrub(e);
+  });
+  const endScrub = e => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    bar.classList.remove('scrubbing');
+    previewScrub(e);
+    scheduleSeek(pendingSeek);
+  };
+  bar.addEventListener('pointerup', endScrub);
+  bar.addEventListener('pointercancel', () => {
+    if (!scrubbing) return;
+    scrubbing = false;
+    bar.classList.remove('scrubbing');
+    pendingSeek = -1;
+    seekLock = false;
+    syncPlayer();
+  });
+
+  const onKey = e => {
+    if (e.isComposing) return;
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
+    if (e.key === ' ') { e.preventDefault(); e.stopPropagation(); toggle(); return; }
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault(); e.stopPropagation();
+      nudgeSeek(e.key === 'ArrowLeft' ? -5 : 5);
+    }
+  };
+  const close = () => {
+    if (closed) return;
+    audRemember(); // 关闭前直接记录实时位置（v1.59），不等下一次 timeupdate
+    closed = true;
+    clearTimeout(seekTimer);
+    seekTimer = 0;
+    audio.pause();
+    if (srcBtn) srcBtn.classList.remove('playing', 'aud-open');
+    audio.removeAttribute('src');
+    audio.load();
+    document.removeEventListener('keydown', onKey, true);
+    ov.remove();
+    if (prev && prev.focus) prev.focus();
+  };
+  document.addEventListener('keydown', onKey, true);
+  ov.querySelector('.m-cancel').addEventListener('click', close);
+  ov.addEventListener('mousedown', e => { if (e.target === ov) close(); });
+  // 续播（v1.56）：有有效记忆位置（>0.5s 且未接近结尾）时，metadata 就绪后
+  // 跳到上次位置继续播放；否则正常从头播放。play 仍在点击手势链路内发起。
+  const resumeAt = audPositions.get(audKey) || 0;
+  audio.src = src;
+  if (resumeAt > 0.5) {
+    audio.addEventListener('loadedmetadata', () => {
+      if (Number.isFinite(audio.duration) && resumeAt < audio.duration - 0.5) audio.currentTime = resumeAt;
+    }, { once: true });
+  }
+  audio.play().catch(() => {});
+}
+
+/* ===== 曲目名称区单击选中 / 双击跳转（§6.3 v1.77） =====
+   单击曲名：整行 .row-sel 选中并文本选中曲名全称（260ms 延迟提交，与双击区分）；
+   双击曲名：Trim SDK 打开文件管理器跳到第一个副本真实路径的父目录，只读、不受锁定影响。 */
+function clearTrackSel() {
+  selectedTrackKey = null;
+  document.querySelectorAll('#tracks tr.row-sel').forEach(tr => tr.classList.remove('row-sel'));
+}
+function selectTrackName(key, tdName) {
+  selectedTrackKey = key;
+  document.querySelectorAll('#tracks tr.row-sel').forEach(tr => tr.classList.remove('row-sel'));
+  const tr = tdName.closest('tr');
+  if (tr) tr.classList.add('row-sel');
+  const nameEl = tdName.querySelector('.tname');
+  if (nameEl) {
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(nameEl);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  }
+}
+
+document.getElementById('tracks').addEventListener('click', async e => {
+  const copyBtn = e.target.closest('button[data-copy-path]');
+  if (copyBtn) {
+    try { await copyText(copyBtn.dataset.copyPath); toast('已复制文件实际路径', 'success'); }
+    catch (err) { toast('复制失败，请手动复制路径', 'error'); }
+    return;
+  }
+  const toggleBtn = e.target.closest('button[data-path-toggle]');
+  if (toggleBtn) {
+    const k = toggleBtn.dataset.pathToggle;
+    if (expandedPaths.has(k)) expandedPaths.delete(k); else expandedPaths.add(k);
+    renderTracksPage();
+    return;
+  }
+  const auditionBtn = e.target.closest('button[data-audition]');
+  if (auditionBtn) {
+    const id = auditionBtn.dataset.audition;
+    if (id) openAuditionModal(id, auditionBtn.dataset.kind, auditionBtn);
+    return;
+  }
+  const btn = e.target.closest('button[data-review], button[data-del]');
+  if (!btn) {
+    // 非操作按钮（§6.3 v1.77）：名称区文字单击延迟选中整行并选中文本，其它单元格清除选中
+    clearTimeout(trackClickTimer);
+    const tdName = e.target.closest('td.td-name');
+    const selKey = tdName && tdName.closest('tr')?.dataset.trackKey;
+    if (!selKey) { clearTrackSel(); return; }
+    trackClickTimer = setTimeout(() => selectTrackName(selKey, tdName), 260);
+    return;
+  }
+  hidePreview();
+  hideConfTip(); // 打开改判 / 删除弹窗前隐藏置信度提示
+  reviewHoverBtn = null;
+  const field = btn.dataset.del ? 'delete' : 'review';
+  if (tracksLocked && lockScope[field]) { toast(`曲目${scopeText()}已锁定，请先解锁`, 'warn'); return; }
+  const kind = btn.dataset.kind;
+  const del = btn.dataset.del;
+  const ident = v => kind === 'md5' ? {md5: v} : {file_id: v};
+  if (del) {
+    const ok = await openModal({
+      title: '删除曲目',
+      body: '将删除该曲目在所有目录中的副本音频文件、同名歌词与封面图及相关记录，目录删空时会一并删除空目录，此操作不可撤销。',
+      confirmText: '删除全部副本',
+      danger: true
+    });
+    if (!ok) return;
+    setBtnLoading(btn, '删除中…');
+    try { await postJSON('api/delete', ident(del)); toast('已删除该曲目及全部副本、同名歌词与封面', 'success'); armLockTimer(); await loadData(); }
+    catch (err) { toast(err.message, 'error'); }
+    finally { clearBtnLoading(btn); }
+    return;
+  }
+  const id = btn.dataset.review;
+  if (!id) return;
+  const track = allTracks.find(t => (t.md5 || t.file_id) === id && (t.md5 ? 'md5' : 'file_id') === kind);
+  if (track) await openReviewModal(track, ident(id));
+});
+
+document.getElementById('tracks').addEventListener('dblclick', async e => {
+  // 双击名称区（§6.3 v1.77）：取消挂起的单击选中，文件管理器跳到第一个副本所在文件夹
+  if (isModalOpen()) return;
+  const tdName = e.target.closest('td.td-name');
+  if (!tdName || e.target.closest('button')) return;
+  clearTimeout(trackClickTimer);
+  const realPath = tdName.closest('tr')?.dataset.realPath;
+  if (!realPath) return;
+  const trim = await trimPromise;
+  if (!trim) { toast('仅在 fnOS 桌面内打开本应用时才能跳转文件管理器；可单击路径复制实际路径后自行查看。', 'warn'); return; }
+  try {
+    await trim.openFileManager(dirName(realPath));
+    toast('已在文件管理器中打开所在文件夹', 'success');
+  } catch (err) {
+    // 独立浏览器直开时 trim 实例非 null，但宿主桥接不可用（Host bridge 报错），同样按降级提示
+    const msg = err && err.message || String(err || '');
+    if (/Host bridge|outside iframe/i.test(msg)) {
+      toast('仅在 fnOS 桌面内打开本应用时才能跳转文件管理器；可单击路径复制实际路径后自行查看。', 'warn');
+      return;
+    }
+    toast('打开文件管理器失败：' + msg, 'error');
+  }
+});
+
+/* ===== 曲目页：改判 hover 预览卡 =====
+   鼠标在「改判」上停留 500ms 弹出只读标签摘要（无编辑状态，消失无损失），移开即隐藏；
+   锁定状态也可预览；点击仍按锁定状态决定是否打开完整改判弹窗。卡片 pointer-events:none，不与鼠标争抢事件。 */
+const previewEl = document.createElement('div');
+previewEl.className = 'track-preview';
+previewEl.setAttribute('role', 'tooltip');
+let previewTimer = 0, previewSeq = 0;
+let reviewHoverBtn = null, pendingVerifyRender = false, reviewLeaveTimer = 0;
+function hidePreview() {
+  previewSeq++;
+  clearTimeout(previewTimer);
+  previewEl.classList.remove('show');
+  previewEl.remove();
+}
+function flushReviewHoverRender() {
+  if (reviewHoverBtn || isModalOpen() || gridDrag) return;
+  if (latestTableData && latestTableData.sig !== lastTableSig) renderLatestTable();
+  else if (pendingVerifyRender) { pendingVerifyRender = false; renderTracksPage(); }
+}
+function scheduleReviewHoverFlush() {
+  clearTimeout(reviewLeaveTimer);
+  reviewLeaveTimer = setTimeout(() => { reviewLeaveTimer = 0; flushReviewHoverRender(); }, 0);
+}
+function endReviewHover() {
+  reviewHoverBtn = null;
+  hidePreview();
+  scheduleReviewHoverFlush();
+}
+function dismissReviewHover() {
+  if (reviewHoverBtn || previewEl.isConnected) endReviewHover();
+}
+function showPreview(btn, track) {
+  const seq = ++previewSeq;
+  const other = track.other_genre == null ? '读取中…' : (track.other_genre.length ? track.other_genre.join('、') : '—');
+  previewEl.innerHTML = `<b class="tp-name" title="${esc(baseName(track.paths[0]))}">${esc(baseName(track.paths[0]))}</b>` +
+    DIMS.map(d => `<div class="tp-row"><span>${d.label}</span><b>${esc(dimLabel(d.field, track[d.field]) || '—')}</b></div>`).join('') +
+    `<div class="tp-row"><span>其它</span><b class="tp-other">${esc(other)}</b></div>`;
+  document.body.appendChild(previewEl);
+  previewEl.classList.add('show'); // 先显示再测量，display:none 时尺寸为 0
+  const r = btn.getBoundingClientRect();
+  const pw = previewEl.offsetWidth, ph = previewEl.offsetHeight;
+  let x = Math.min(Math.max(8, r.right - pw), window.innerWidth - pw - 8);
+  let y = r.bottom + 6;
+  if (y + ph > window.innerHeight - 8) y = Math.max(8, r.top - ph - 6);
+  previewEl.style.left = x + 'px';
+  previewEl.style.top = y + 'px';
+
+  if (track.other_genre == null) {
+    const ident = track.md5 ? {md5: track.md5} : {file_id: track.file_id};
+    ensureOtherGenre(track, ident).then(() => {
+      if (seq === previewSeq && btn.isConnected) showPreview(btn, track);
+    }).catch(() => {
+      if (seq !== previewSeq) return;
+      const value = previewEl.querySelector('.tp-other');
+      if (value) value.textContent = '读取失败';
+    });
+  }
+}
+document.getElementById('tracks').addEventListener('mouseover', e => {
+  const btn = e.target.closest('button[data-review]');
+  if (!btn || reviewHoverBtn === btn) return;
+  reviewHoverBtn = btn;
+  clearTimeout(reviewLeaveTimer);
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(() => {
+    if (reviewHoverBtn !== btn || !btn.isConnected) return;
+    const kind = btn.dataset.kind, id = btn.dataset.review;
+    const track = id && allTracks.find(t => (t.md5 || t.file_id) === id && (t.md5 ? 'md5' : 'file_id') === kind);
+    if (track) showPreview(btn, track);
+  }, 500);
+});
+document.getElementById('tracks').addEventListener('mouseout', e => {
+  const btn = e.target.closest && e.target.closest('button[data-review]');
+  if (!btn || btn !== reviewHoverBtn) return;
+  if (e.relatedTarget && btn.contains(e.relatedTarget)) return;
+  endReviewHover();
+});
+const tracksTableWrap = document.querySelector('#page-tracks .table-wrap');
+if (tracksTableWrap) tracksTableWrap.addEventListener('scroll', dismissReviewHover, {passive:true});
+window.addEventListener('blur', dismissReviewHover);
+
+/* ===== 曲目页：置信度悬停快速提示（v1.36，v1.41 两列对齐，v1.75 立即显示 + 紧凑框体）
+   原生 title 约 1 秒才弹出，这里鼠标经过立即显示自绘明细；标签左 / 百分比右分列，移出 / 滚动 / 失焦 / 重建 / 切页 / 弹窗即隐藏。 */
+const confTipEl = document.createElement('div');
+confTipEl.className = 'conf-tip';
+confTipEl.setAttribute('role', 'tooltip');
+let confHoverEl = null;
+function hideConfTip() {
+  confHoverEl = null;
+  confTipEl.classList.remove('show');
+  confTipEl.remove();
+}
+function showConfTip(anchor) {
+  // 明细按行拆为「标签 / 数值」两列，数值右对齐 + tabular-nums，避免不同长度标签导致百分比参差；v1.75 类型/标签仅百分数时省略数值列
+  const lines = (anchor.getAttribute('data-conf-tip') || '').split('\n').filter(Boolean);
+  confTipEl.innerHTML = lines.map(line => {
+    const cut = line.lastIndexOf(' ');
+    const label = cut >= 0 ? line.slice(0, cut) : line;
+    const value = cut >= 0 ? line.slice(cut + 1) : '';
+    return `<div class="ct-row"><span>${esc(label)}</span>${value ? `<b>${esc(value)}</b>` : ''}</div>`;
+  }).join('');
+  document.body.appendChild(confTipEl);
+  confTipEl.classList.add('show'); // 先显示再测量，display:none 时尺寸为 0
+  const r = anchor.getBoundingClientRect();
+  const pw = confTipEl.offsetWidth, ph = confTipEl.offsetHeight;
+  let x = Math.min(Math.max(8, r.left + r.width / 2 - pw / 2), window.innerWidth - pw - 8);
+  let y = r.bottom + 6;
+  if (y + ph > window.innerHeight - 8) y = Math.max(8, r.top - ph - 6);
+  confTipEl.style.left = x + 'px';
+  confTipEl.style.top = y + 'px';
+}
+document.getElementById('tracks').addEventListener('mouseover', e => {
+  const conf = e.target.closest && e.target.closest('[data-conf-tip]'); // v1.71：扩展到类型/五维标签
+  if (!conf || conf === confHoverEl) return;
+  confHoverEl = conf;
+  if (conf.isConnected) showConfTip(conf); // v1.75：鼠标经过立即显示
+});
+document.getElementById('tracks').addEventListener('mouseout', e => {
+  const conf = e.target.closest && e.target.closest('[data-conf-tip]');
+  if (!conf || conf !== confHoverEl) return;
+  if (e.relatedTarget && conf.contains(e.relatedTarget)) return;
+  hideConfTip();
+});
+if (tracksTableWrap) tracksTableWrap.addEventListener('scroll', hideConfTip, {passive:true});
+window.addEventListener('blur', hideConfTip);
+
+/* ===== 任务 ===== */
+function taskStatus(zh) {
+  return {queued:'排队中', running:'进行中', paused:'已暂停', done:'已完成', failed:'失败', stopped:'已结束'}[zh] || zh;
+}
+function chipClass(zh) {
+  return {queued:'neutral', running:'info', paused:'warn', done:'success', failed:'danger', stopped:'neutral'}[zh] || 'neutral';
+}
+function progressBar(done, total) {
+  const pct = total ? Math.min(100, done * 100 / total) : 0;
+  const pctText = pct.toFixed(2);
+  return `<div class="task-progress"><div class="bar"><i style="width:${pctText}%;min-width:${pct > 0 ? 2 : 0}px"></i></div>` +
+    `<span class="task-pct">${pctText}%</span><span class="muted task-count">${done}/${total}</span></div>`;
+}
+// 运行中按已完成曲目的平均耗时预估剩余时间；暂停/非运行状态不展示
+function fmtEta(sec) {
+  sec = Math.max(1, Math.ceil(sec));
+  if (sec < 60) return `${sec} 秒`;
+  const mins = Math.ceil(sec / 60);
+  const h = Math.floor(mins / 60), m = mins % 60;
+  return h ? `${h} 小时${m ? ` ${m} 分` : ''}` : `${m} 分`;
+}
+function taskEtaText(t) {
+  if (t.status !== 'running') return '';
+  const done = Number(t.finished_count || 0), total = Number(t.total_count || 0);
+  const started = Number(t.started_at || 0);
+  if (!started || total <= done) return '';
+  if (done <= 0) return '预计剩余 计算中…';
+  const elapsed = Math.floor(Date.now() / 1000) - started;
+  if (elapsed <= 0) return '预计剩余 计算中…';
+  return `预计剩余 ${fmtEta((total - done) * elapsed / done)}`;
+}
+// 任务类型由扫描配置生成：区分增量/全量，并把范围摘要放在悬停提示中
+function scanTypeLabel(t) {
+  let p = null;
+  try { p = JSON.parse(t.params || 'null'); } catch {}
+  if (!p) return {label:'扫描', detail:'历史任务（无扫描配置）'};
+  const bits = [];
+  if (Array.isArray(p.dirs) && p.dirs.length) bits.push(`${p.dirs.length} 个目录`);
+  if (Array.isArray(p.keywords) && p.keywords.length) bits.push(`关键字「${p.keywords.join('、')}」`);
+  return {label: p.mode === 'full' ? '全量重新识别' : '增量扫描', detail: bits.join(' · ') || '全部已配置目录'};
+}
+// 任务记录表用短时间格式（不含秒），减少「更新时间」列宽
+function fmtTimeShort(ts) {
+  const d = new Date(ts * 1000), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+// 点击暂停后到后端确认前的乐观状态；轮询重绘由 current.pause_requested 接管
+const pendingPauseIds = new Set();
+function renderTasks(taskList, current) {
+  const t = current && current.task;
+  const eta = t ? taskEtaText(t) : '';
+  if (!t) pendingPauseIds.clear();
+  else for (const id of pendingPauseIds) if (id !== t.id || t.status !== 'running') pendingPauseIds.delete(id);
+  const pausePending = !!(t && t.status === 'running' && (t.pause_requested === true || pendingPauseIds.has(t.id)));
+  const pauseBtnHtml = t && t.status === 'running'
+    ? (pausePending
+      ? `<button class="secondary" data-task-pause="${t.id}" disabled><span class="spinner"></span><span>暂停中…</span></button>`
+      : `<button class="secondary" data-task-pause="${t.id}">${icon('pause', 13)}暂停</button>`)
+    : '';
+  document.getElementById('currentTask').innerHTML = t ? `
+    <div class="current-card${t.status === 'running' ? ' running' : ''}">
+      <div class="current-head">
+        <b>#${t.id} ${esc(scanTypeLabel(t).label)}</b>
+        <span class="chip chip-${chipClass(t.status)}"><i class="dot"></i>${taskStatus(t.status)}</span>
+        ${t.pause_reason === 'quiet' ? `<span class="quiet-hint">${icon('moon', 14)}静默时段，结束后自动续跑</span>` : ''}
+        <div class="current-actions">
+          <div class="current-btns">
+            ${pauseBtnHtml}
+            ${t.status === 'paused' ? `<button class="primary" data-task-resume="${t.id}">${icon('play', 13)}启动</button>` : ''}
+            <button class="danger" data-task-stop="${t.id}">${icon('stop', 13)}结束</button>
+          </div>
+          ${eta ? `<span class="current-eta">${eta}</span>` : ''}
+        </div>
+      </div>
+      <div class="current-grid">
+        <div><label>进度</label>${progressBar(t.finished_count, t.total_count)}
+          ${t.failed_count ? `<button type="button" class="chip chip-danger" data-view-log="${t.id}" title="查看该任务的失败日志"><i class="dot"></i>失败 ${t.failed_count}</button>` : ''}</div>
+        <div><label>当前/下一曲目</label><div class="cur-file">${icon('waveform', 14)}<span title="${esc(current.current && (current.current.display_path || current.current.path) || '')}">${esc(current.current && (current.current.display_path || current.current.path) || '—')}</span></div></div>
+        <div><label>更新时间</label><div class="mono">${new Date(t.updated_at * 1000).toLocaleString('zh-CN', {hour12: false})}</div></div>
+      </div>
+    </div>` : emptyState('暂无进行中的任务', '在上方「扫描配置」中点击「开始扫描」创建任务');
+  const wrap = document.querySelector('#page-tasks .table-wrap');
+  const st = wrap ? {top: wrap.scrollTop, left: wrap.scrollLeft} : null;
+  document.getElementById('tasks').innerHTML = taskList.map(t => {
+    const pct = t.total_count ? Math.round(t.finished_count * 100 / t.total_count) : 0;
+    return `<tr>
+      <td class="num-cell">${t.id}</td>
+      <td class="nowrap" title="${esc(scanTypeLabel(t).detail)}"><span class="tag tag-type">${esc(scanTypeLabel(t).label)}</span></td>
+      <td class="nowrap"><span class="chip chip-${chipClass(t.status)}"><i class="dot"></i>${taskStatus(t.status)}${t.pause_reason === 'quiet' ? '（静默时段）' : ''}</span></td>
+      <td class="nowrap"><span class="mini-bar"><i style="width:${pct}%"></i></span> <span class="muted">${t.finished_count}/${t.total_count}</span></td>
+      <td class="num-cell${t.failed_count ? ' danger' : ''}">${t.failed_count ? `<button type="button" class="link-fail" data-view-log="${t.id}" title="查看该任务的失败日志">${t.failed_count}</button>` : '0'}</td>
+      <td class="nowrap num-cell">${fmtTimeShort(t.updated_at)}</td>
+      <td class="actions">${t.status === 'done' || t.status === 'failed' || t.status === 'stopped' ? `<button class="danger" data-del-task="${t.id}">${icon('trash', 14)}删除</button>` : ''}</td></tr>`;
+  }).join('') || `<tr><td colspan="7">${emptyState('暂无任务', '在上方「扫描配置」中点击「开始扫描」创建任务')}</td></tr>`;
+  if (wrap && st) { wrap.scrollTop = st.top; wrap.scrollLeft = st.left; }
+}
+
+document.getElementById('tasks').addEventListener('click', async e => {
+  const logBtn = e.target.closest('button[data-view-log]');
+  if (logBtn) { await openTaskLogModal(Number(logBtn.dataset.viewLog)); return; }
+  const btn = e.target.closest('button[data-del-task]');
+  if (!btn) return;
+  const ok = await openModal({
+    title: '删除任务记录',
+    body: '将删除该任务记录及其条目明细，此操作不可撤销。',
+    confirmText: '删除',
+    danger: true
+  });
+  if (!ok) return;
+  setBtnLoading(btn, '删除中…');
+  try { await postJSON('api/tasks/delete', {id: Number(btn.dataset.delTask)}); toast('任务记录已删除', 'success'); await loadData(); }
+  catch (err) { toast(err.message, 'error'); }
+  finally { clearBtnLoading(btn); }
+});
+
+// 当前任务人工控制：暂停 / 启动 / 结束（结束需确认）
+document.getElementById('currentTask').addEventListener('click', async e => {
+  const logBtn = e.target.closest('button[data-view-log]');
+  if (logBtn) { await openTaskLogModal(Number(logBtn.dataset.viewLog)); return; }
+  const pauseBtn = e.target.closest('button[data-task-pause]');
+  const resumeBtn = e.target.closest('button[data-task-resume]');
+  const stopBtn = e.target.closest('button[data-task-stop]');
+  if (pauseBtn) {
+    const id = Number(pauseBtn.dataset.taskPause);
+    pendingPauseIds.add(id);
+    setBtnLoading(pauseBtn, '暂停中…');
+    try {
+      await postJSON('api/tasks/pause', {id});
+      toast('已请求暂停，将在当前曲目处理完成后暂停', 'success');
+      await loadData();
+    } catch (err) {
+      pendingPauseIds.delete(id);
+      toast(err.message, 'error');
+      await loadData();
+    }
+    return;
+  }
+  if (resumeBtn) {
+    const id = Number(resumeBtn.dataset.taskResume);
+    pendingPauseIds.delete(id);
+    setBtnLoading(resumeBtn, '启动中…');
+    try {
+      await postJSON('api/tasks/resume', {id});
+      toast('任务已启动', 'success');
+      await loadData();
+    } catch (err) { toast(err.message, 'error'); }
+    finally { clearBtnLoading(resumeBtn); }
+    return;
+  }
+  if (stopBtn) {
+    const id = Number(stopBtn.dataset.taskStop);
+    pendingPauseIds.delete(id);
+    const ok = await openModal({
+      title: '结束当前任务',
+      body: '将立即中断当前曲目的处理并结束该任务，剩余未处理的曲目不再继续，此操作不可撤销。',
+      confirmText: '结束',
+      danger: true
+    });
+    if (!ok) return;
+    setBtnLoading(stopBtn, '结束中…');
+    try {
+      await postJSON('api/tasks/stop', {id});
+      toast('任务已结束', 'success');
+      await loadData();
+    } catch (err) { toast(err.message, 'error'); }
+    finally { clearBtnLoading(stopBtn); }
+  }
+});
+
+/* ===== 任务页：扫描配置 ===== */
+let scanMode = 'incremental';
+function renderScanDirs() {
+  document.getElementById('scanDirs').innerHTML = musicDirs.length ? musicDirs.map(d =>
+    `<div class="rule"><label><input type="checkbox" checked value="${esc(d)}"><span>${esc(showDir(d))}</span></label></div>`
+  ).join('') : '<span class="muted">尚未配置音乐目录，请先在「设置」页添加。</span>';
+  updateScanScope();
+}
+function selectedScanDirs() {
+  return [...document.querySelectorAll('#scanDirs input:checked')].map(i => i.value);
+}
+function scanKeywords() {
+  return document.getElementById('scanKeywords').value.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean);
+}
+function updateScanScope() {
+  const dirs = selectedScanDirs(), kws = scanKeywords();
+  document.getElementById('scanScopeHint').textContent =
+    `本次扫描：${dirs.length}/${musicDirs.length} 个目录 · ${kws.length ? `关键字「${kws.join('、')}」` : '不限关键字'} · ${scanMode === 'full' ? '全量重新识别' : '增量扫描'}`;
+}
+document.getElementById('scanDirs').addEventListener('change', updateScanScope);
+document.getElementById('scanKeywords').addEventListener('input', updateScanScope);
+document.getElementById('scanModeGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  scanMode = v;
+  document.querySelectorAll('#scanModeGroup button').forEach(b => b.classList.toggle('active', b.dataset.v === v));
+  updateScanScope();
+});
+document.getElementById('startScanBtn').onclick = async () => {
+  const btn = document.getElementById('startScanBtn');
+  if (!musicDirs.length) { toast('请先在「设置」页添加音乐目录', 'warn'); return; }
+  const dirs = selectedScanDirs();
+  if (!dirs.length) { toast('请至少选择一个扫描目标目录', 'warn'); return; }
+  setBtnLoading(btn, '扫描中…');
+  try {
+    await postJSON('api/scan', {dirs, keywords: scanKeywords(), mode: scanMode});
+    toast('扫描任务已创建', 'success');
+    await loadData();
+  } catch (e) { toast(e.message, 'error'); }
+  finally { clearBtnLoading(btn); }
+};
+
+/* ===== 设置：静默时段 ===== */
+let quietRules = [];      // QuietRule 列表，与后端 quiet_hours JSON 一致
+let quietMode = 'daily';  // 'daily' | 'weekly'
+function parseQuiet(json) {
+  try { const r = JSON.parse(json || '[]'); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+const savebarEl = document.getElementById('savebar');
+function markDirty() {
+  savebarEl.classList.add('dirty');
+  if (!settingsLocked) armSettingsLockTimer(); // 有修改即重新计时，避免编辑中被自动锁定
+}
+function clearDirty() { savebarEl.classList.remove('dirty'); }
+
+/* ===== 设置锁定（防误操作）：默认锁定，解锁后无修改自动重新锁定，持久化到 localStorage ===== */
+const settingsBodyEl = document.getElementById('settingsBody');
+const settingsLockBtn = document.getElementById('settingsLockBtn');
+let settingsLocked = true; // 默认锁定；仅显式解锁会持久化为 '0'
+let settingsLockTimer = 0;
+let settingsVisited = false; // 本次会话是否已进入过设置页：首次进入强制锁定
+try { settingsLocked = localStorage.getItem('mf-settings-locked') !== '0'; } catch (e) {}
+function clearSettingsLockTimer() { clearTimeout(settingsLockTimer); settingsLockTimer = 0; }
+function armSettingsLockTimer() {
+  clearSettingsLockTimer();
+  if (settingsLocked || lockTimeout <= 0) return;
+  settingsLockTimer = setTimeout(() => {
+    settingsLockTimer = 0;
+    settingsLocked = true;
+    try { localStorage.setItem('mf-settings-locked', '1'); } catch (e) {}
+    renderSettingsLock();
+    toast('长时间无操作，已自动锁定设置', 'info');
+  }, lockTimeout * 1000);
+}
+let downloadBusy = false;
+let uploadBusy = false;
+function renderSettingsLock() {
+  settingsBodyEl.disabled = settingsLocked;
+  // 面板 06 在 fieldset 之外：下载是只读远端操作，锁定态可用；上传与文件选择需解锁
+  for (const id of ['idleTimeout', 'taskLimit', 'modelParts', 'modelManifest']) {
+    document.getElementById(id).disabled = settingsLocked;
+  }
+  document.getElementById('downloadModels').disabled = downloadBusy || uploadBusy;
+  document.getElementById('uploadModels').disabled = settingsLocked || downloadBusy || uploadBusy;
+  settingsLockBtn.innerHTML = icon(settingsLocked ? 'lock' : 'unlock', 16);
+  settingsLockBtn.classList.toggle('locked', settingsLocked);
+  const tip = settingsLocked ? '设置已锁定，点击解锁后再修改'
+    : lockTimeout > 0 ? `已解锁设置，${lockTimeout} 秒内无修改将自动锁定`
+    : '已解锁设置，点击锁定';
+  settingsLockBtn.setAttribute('aria-label', tip);
+  settingsLockBtn.dataset.tip = tip;
+}
+settingsLockBtn.addEventListener('click', () => {
+  settingsLocked = !settingsLocked;
+  try { localStorage.setItem('mf-settings-locked', settingsLocked ? '1' : '0'); } catch (e) {}
+  if (settingsLocked) clearSettingsLockTimer(); else armSettingsLockTimer(); // 解锁后启动自动锁定计时
+  renderSettingsLock();
+  toast(settingsLocked ? '已锁定设置，解锁后才能修改' : '已解锁设置', 'success');
+});
+// 键盘兜底：锁定时静默时段网格仍可 Tab 聚焦，拦截其空格/回车/方向键操作
+settingsBodyEl.addEventListener('keydown', e => {
+  if (settingsLocked && e.target.closest && e.target.closest('td.cell')) {
+    e.preventDefault(); e.stopPropagation();
+  }
+}, true);
+// 设置页文本类输入双击全选已有内容（v1.39），不适用于 checkbox / file / date / time 等
+document.getElementById('page-settings').addEventListener('dblclick', e => {
+  const el = e.target;
+  if (!(el instanceof HTMLInputElement)) return;
+  if (['checkbox', 'radio', 'file', 'date', 'time', 'month', 'week', 'datetime-local', 'range', 'color', 'button', 'submit', 'reset', 'hidden'].includes(el.type)) return;
+  try { el.select(); } catch (_) {}
+});
+renderSettingsLock();
+function ruleRowHTML(rule) {
+  return `<div class="rule">
+    <label>开始 <input class="start" type="time" value="${esc(rule.start || '')}"></label>
+    <label>结束 <input class="end" type="time" value="${esc(rule.end || '')}"></label>
+    <button type="button" class="danger" data-del-rule>移除</button>
+  </div>`;
+}
+// 按周：周时段网格选择器（Weekly Time Slot Grid Picker）
+// 列 = 星期（周一…周日），行 = 小时（00:00…23:00），单元格 = 1 小时时间片；
+// 支持按下拖拽框选，起始单元格的选中状态决定本次拖拽是「选中」还是「取消」。
+// 周配置只有一份，存在 weekGrid[day][hour]；保存时按连续时段合并为 QuietRule 列表。
+let weekGrid = Array.from({length: 7}, () => Array(24).fill(false));
+let gridDrag = null; // {value: boolean} 拖拽目标状态
+const pad2 = n => String(n).padStart(2, '0');
+const hmToMin = s => { const [h, m] = String(s || '0:0').split(':').map(Number); return (h || 0) * 60 + (m || 0); };
+
+function gridFromRules(rules) {
+  const g = Array.from({length: 7}, () => Array(24).fill(false));
+  for (const r of rules) {
+    if (r.type !== 'weekly') continue;
+    const s = Math.floor(hmToMin(r.start) / 60), e = Math.ceil(hmToMin(r.end) / 60);
+    for (const d of r.weekdays || []) {
+      if (e <= s) { // 跨零点（与后端 ruleContains 的 spansMidnight 一致；起止相同视为全天）
+        for (let h = s; h < 24; h++) g[d][h] = true;
+        for (let h = 0; h < e; h++) g[d][h] = true;
+      } else {
+        for (let h = s; h < e && h < 24; h++) g[d][h] = true;
+      }
+    }
+  }
+  return g;
+}
+function rulesFromGrid() {
+  const runs = [];
+  for (let d = 0; d < 7; d++) {
+    for (let h = 0; h < 24; ) {
+      if (!weekGrid[d][h]) { h++; continue; }
+      const s = h;
+      while (h < 24 && weekGrid[d][h]) h++;
+      runs.push({d, s, e: h});
+    }
+  }
+  const merged = {};
+  for (const r of runs) {
+    const k = r.s + '-' + r.e;
+    (merged[k] = merged[k] || {type: 'weekly', weekdays: [], start: pad2(r.s) + ':00', end: pad2(r.e) + ':00'}).weekdays.push(r.d);
+  }
+  return Object.values(merged);
+}
+function weeklyGridHTML() {
+  // 当日列头高亮：new Date().getDay()（周日=0）与 weekdays 首元素（Go time.Weekday 值）一致，直接映射列序
+  const todayCol = weekdays.findIndex(([d]) => d === new Date().getDay());
+  let html = '<div class="grid-wrap"><table class="grid" role="grid"><thead><tr role="row"><th class="hlabel" scope="col"></th>' +
+    weekdays.map(([, n], c) => `<th scope="col"${c === todayCol ? ' class="today"' : ''}>${n}</th>`).join('') + '</tr></thead><tbody>';
+  for (let h = 0; h < 24; h++) {
+    html += `<tr role="row"><th scope="row" class="hlabel${h % 3 === 0 ? ' major' : ''}">${pad2(h)}:00</th>`;
+    weekdays.forEach(([d], c) => {
+      html += `<td class="cell${weekGrid[d][h] ? ' on' : ''}" role="gridcell" aria-selected="${weekGrid[d][h]}" tabindex="-1" data-c="${c}" data-d="${d}" data-h="${h}" title="${weekdays[c][1]} ${pad2(h)}:00"></td>`;
+    });
+    html += '</tr>';
+  }
+  return html + '</tbody></table></div>' +
+    '<div class="grid-legend"><span class="lg lg-off">0 = 可运行</span><span class="lg lg-on">1 = 静默</span>' +
+    '<span>点击或拖拽框选，保存时自动合并连续时段</span></div>' +
+    '<div id="gridSummary" class="muted" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;margin-top:8px">' +
+    icon('info', 14) + '<span id="gridSummaryText"></span></div>';
+}
+function updateGridSummary() {
+  const el = document.getElementById('gridSummaryText'); if (!el) return;
+  const n = weekGrid.reduce((s, row) => s + row.filter(Boolean).length, 0);
+  el.textContent = n ? `已选 ${n} 个小时片段，保存时自动合并为连续时段` : '点击或拖拽选择静默时段';
+}
+function initGridKeys() {
+  // roving tabindex：168 格仅 1 个 Tab 停靠点，方向键移动，空格/回车切换
+  let first = true;
+  document.querySelectorAll('#quietRules td.cell').forEach(c => { c.tabIndex = first ? 0 : -1; first = false; });
+}
+function renderQuietRules() {
+  document.getElementById('modeDaily').classList.toggle('active', quietMode === 'daily');
+  document.getElementById('modeWeekly').classList.toggle('active', quietMode === 'weekly');
+  document.getElementById('addRule').style.display = quietMode === 'weekly' ? 'none' : '';
+  const gridEl = document.getElementById('quietRules');
+  gridEl.innerHTML = quietMode === 'weekly'
+    ? weeklyGridHTML()
+    : (quietRules.map(ruleRowHTML).join('') || '<span class="muted">尚未配置，点击「添加时间段」新增规则。</span>');
+  if (quietMode === 'weekly') { updateGridSummary(); initGridKeys(); }
+}
+// 按天规则去重：起止时间完全相同的只保留一条（周→天展开、旧配置加载均可能产生重复）
+function dedupeDaily(rules) {
+  const seen = new Set();
+  return rules.filter(r => {
+    const k = r.start + '-' + r.end;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+function collectDailyRules() {
+  const rules = [];
+  document.querySelectorAll('#quietRules .rule').forEach(el => {
+    const start = el.querySelector('.start').value, end = el.querySelector('.end').value;
+    if (start && end) rules.push({type: 'daily', weekdays: [], start, end});
+  });
+  return dedupeDaily(rules);
+}
+function collectQuietRules() {
+  return quietMode === 'weekly' ? rulesFromGrid() : collectDailyRules();
+}
+document.getElementById('modeDaily').onclick = () => {
+  if (quietMode === 'weekly') quietRules = dedupeDaily(rulesFromGrid().flatMap(r =>
+    // input[type=time] 不接受 24:00；按天规则用 00:00 表示次日零点，与后端跨零点语义一致
+    r.weekdays.map(d => ({type: 'daily', weekdays: [], start: r.start, end: r.end === '24:00' ? '00:00' : r.end}))));
+  else quietRules = collectDailyRules();
+  quietMode = 'daily'; renderQuietRules(); markDirty();
+};
+document.getElementById('modeWeekly').onclick = () => {
+  if (quietMode !== 'weekly') {
+    // 按天规则在网格中展开为每天同样的小时段
+    weekGrid = gridFromRules(collectDailyRules().map(r => ({...r, type: 'weekly', weekdays: [0, 1, 2, 3, 4, 5, 6]})));
+  }
+  quietMode = 'weekly'; renderQuietRules(); markDirty();
+};
+document.getElementById('addRule').onclick = () => {
+  quietRules = collectDailyRules();
+  quietRules.push({type: 'daily', weekdays: [], start: '23:00', end: '07:00'});
+  renderQuietRules(); markDirty();
+};
+document.getElementById('quietRules').addEventListener('click', e => {
+  if (e.target.dataset.delRule === undefined) return;
+  const idx = [...document.querySelectorAll('#quietRules .rule')].indexOf(e.target.closest('.rule'));
+  quietRules = collectDailyRules();
+  quietRules.splice(idx, 1);
+  renderQuietRules(); markDirty();
+});
+// 网格拖拽框选：以按下点为锚点，按下点与当前点围成的矩形区域内统一确认/取消；
+// 框缩小或移开时，框外单元格按按下时的快照还原。
+const quietEl = document.getElementById('quietRules');
+function endDrag() { gridDrag = null; quietEl.classList.remove('dragging'); }
+quietEl.addEventListener('mousedown', e => {
+  const cell = e.target.closest('.cell');
+  if (!cell || quietMode !== 'weekly' || e.button !== 0) return;
+  e.preventDefault();
+  const d = +cell.dataset.d, h = +cell.dataset.h;
+  // 锚点用视觉列序（周一=0…周日=6），矩形按列序计算，与 time.Weekday 数值（周日=0）解耦
+  gridDrag = {value: !weekGrid[d][h], anchor: [+cell.dataset.c, h], snapshot: weekGrid.map(r => r.slice())};
+  quietEl.classList.add('dragging');
+  markDirty();
+  applyGridRect(+cell.dataset.c, h);
+});
+quietEl.addEventListener('mouseover', e => {
+  if (!gridDrag) return;
+  if (!(e.buttons & 1)) { endDrag(); return; } // 按键已松开但未收到 mouseup 时兜底，防止悬停误选
+  const cell = e.target.closest('.cell');
+  if (cell) applyGridRect(+cell.dataset.c, +cell.dataset.h);
+});
+quietEl.addEventListener('mouseleave', endDrag);
+document.addEventListener('mouseup', endDrag, true);
+window.addEventListener('mouseup', endDrag, true);
+window.addEventListener('blur', endDrag);
+// 键盘可达（§4.7）：方向键移动焦点，空格/回车切换
+quietEl.addEventListener('keydown', e => {
+  const cell = e.target.closest && e.target.closest('td.cell');
+  if (!cell) return;
+  const c = +cell.dataset.c, h = +cell.dataset.h;
+  if (e.key === ' ' || e.key === 'Enter') {
+    e.preventDefault();
+    const d = weekdays[c][0];
+    weekGrid[d][h] = !weekGrid[d][h];
+    const el = gridCellEl(d, h);
+    if (el) { el.classList.toggle('on', weekGrid[d][h]); el.setAttribute('aria-selected', weekGrid[d][h]); }
+    updateGridSummary(); markDirty();
+    return;
+  }
+  const move = {ArrowLeft: [c - 1, h], ArrowRight: [c + 1, h], ArrowUp: [c, h - 1], ArrowDown: [c, h + 1]}[e.key];
+  if (!move) return;
+  e.preventDefault();
+  const [nc, nh] = move;
+  if (nc < 0 || nc > 6 || nh < 0 || nh > 23) return;
+  const el = gridCellEl(weekdays[nc][0], nh);
+  if (el) el.focus();
+});
+function gridCellEl(d, h) {
+  return document.querySelector(`#quietRules .cell[data-d="${d}"][data-h="${h}"]`);
+}
+function applyGridRect(cc, ch) {
+  const [c0, h0] = gridDrag.anchor;
+  const cMin = Math.min(c0, cc), cMax = Math.max(c0, cc);
+  const hMin = Math.min(h0, ch), hMax = Math.max(h0, ch);
+  for (let c = 0; c < 7; c++) {
+    const d = weekdays[c][0];
+    for (let h = 0; h < 24; h++) {
+      const inRect = c >= cMin && c <= cMax && h >= hMin && h <= hMax;
+      const v = inRect ? gridDrag.value : gridDrag.snapshot[d][h];
+      if (weekGrid[d][h] === v) continue;
+      weekGrid[d][h] = v;
+      const el = gridCellEl(d, h);
+      if (el) { el.classList.toggle('on', v); el.setAttribute('aria-selected', v); }
+    }
+  }
+  updateGridSummary();
+}
+
+/* ===== 设置：回写 Genre 按钮组（点保存才写入） ===== */
+let syncGenre = 'false';
+function renderSync() {
+  document.querySelectorAll('#syncGroup button').forEach(b =>
+    b.classList.toggle('active', b.dataset.v === syncGenre));
+  document.getElementById('thresholdWrap').hidden = syncGenre !== 'true';
+  document.getElementById('thresholdHint').hidden = syncGenre !== 'true';
+}
+document.getElementById('syncGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  syncGenre = v;
+  renderSync(); markDirty();
+});
+
+/* ===== 设置：定时任务 ===== */
+const SCHED_TYPES = ['daily', 'weekly', 'monthly', 'once'];
+let sched = {
+  enabled: false, type: 'daily', time: '03:00',
+  weekdays: [1, 2, 3, 4, 5, 6, 0], days: [1], date: '',
+  dirs: null, keywords: [], mode: 'incremental', syncTag: false
+};
+function splitSchedList(raw) {
+  return String(raw).split(/[\s,，]+/).map(s => s.trim()).filter(Boolean);
+}
+function schedNums(raw) {
+  return splitSchedList(raw).map(s => parseInt(s, 10)).filter(n => Number.isFinite(n));
+}
+function normalizeSchedWeekdays(list) {
+  // 负数先换算为对应星期（-1=周六…-6=周一），再按 0-6 去重、排序
+  return [...new Set(list.filter(n => n >= -6 && n <= 6).map(n => n < 0 ? 7 + n : n))]
+    .sort((a, b) => a - b);
+}
+function normalizeSchedDays(list) {
+  // 相同数字去重后排序；0 与 1 都表示月初，同一天命中多条规则也只创建一个任务
+  return [...new Set(list.filter(n => n >= -31 && n <= 31))].sort((a, b) => a - b);
+}
+function parseSchedDays(raw) {
+  return normalizeSchedDays(schedNums(raw));
+}
+function parseSchedWeekdays(raw) {
+  return normalizeSchedWeekdays(schedNums(raw));
+}
+const SCHED_RULE_HINTS = {
+  daily: '每天在执行时间创建一次扫描任务。',
+  weekly: '每周执行日：0=周日，1-6=周一至周六；负数从周末倒数，-1=周六、-2=周五…-6=周一。多个用逗号分隔，负数会换算成对应星期并自动去重。',
+  monthly: '0/1=月初，1-31=第几天，-1~-31=倒数（-1=月末）；逗号分隔，重复自动去重，当日不存在则跳过。',
+  once: '指定日期只执行一次，过期后不会再创建任务。'
+};
+function parseSched(json) {
+  let v = {};
+  try { v = JSON.parse(json || '{}') || {}; } catch { v = {}; }
+  return {
+    enabled: v.enabled === true,
+    type: SCHED_TYPES.includes(v.type) ? v.type : 'daily',
+    time: /^\d{2}:\d{2}$/.test(v.time || '') ? v.time : '03:00',
+    weekdays: Array.isArray(v.weekdays) && v.weekdays.length ? normalizeSchedWeekdays(v.weekdays.map(Number)) : [1, 2, 3, 4, 5, 6, 0],
+    days: Array.isArray(v.days) && v.days.length ? normalizeSchedDays(v.days.map(Number)) : [1],
+    date: typeof v.date === 'string' ? v.date : '',
+    dirs: Array.isArray(v.dirs) ? v.dirs : null, // null 表示尚未配置，默认全选当前音乐目录
+    keywords: Array.isArray(v.keywords) ? v.keywords : [],
+    mode: v.mode === 'full' ? 'full' : 'incremental',
+    syncTag: v.sync_tag === true
+  };
+}
+function renderSchedDirs() {
+  const el = document.getElementById('schedDirs');
+  if (el.children.length) sched.dirs = [...el.querySelectorAll('input:checked')].map(i => i.value);
+  const picked = sched.dirs || musicDirs;
+  el.innerHTML = musicDirs.length ? musicDirs.map(d =>
+    `<div class="rule"><label><input type="checkbox" ${picked.includes(d) ? 'checked' : ''} value="${esc(d)}"><span>${esc(showDir(d))}</span></label></div>`
+  ).join('') : '<span class="muted">尚未配置音乐目录，请先在上方添加。</span>';
+  sched.dirs = picked.filter(d => musicDirs.includes(d));
+}
+function renderSched() {
+  document.querySelectorAll('#schedEnabledGroup button').forEach(b =>
+    b.classList.toggle('active', b.dataset.v === String(sched.enabled)));
+  document.querySelectorAll('#schedTypeGroup button').forEach(b =>
+    b.classList.toggle('active', b.dataset.v === sched.type));
+  document.querySelectorAll('#schedModeGroup button').forEach(b =>
+    b.classList.toggle('active', b.dataset.v === sched.mode));
+  document.querySelectorAll('#schedSyncGroup button').forEach(b =>
+    b.classList.toggle('active', b.dataset.v === String(sched.syncTag)));
+  document.getElementById('schedTime').value = sched.time;
+  document.getElementById('schedDate').value = sched.date;
+  document.getElementById('schedKeywords').value = sched.keywords.join(' ');
+  document.getElementById('schedDays').value = sched.days.join(',');
+  document.getElementById('schedWeekdays').value = sched.weekdays.join(',');
+  document.getElementById('schedRuleHint').textContent = SCHED_RULE_HINTS[sched.type];
+  document.getElementById('schedDateWrap').style.display = sched.type === 'once' ? '' : 'none';
+  document.getElementById('schedWeekdaysWrap').style.display = sched.type === 'weekly' ? '' : 'none';
+  document.getElementById('schedDaysWrap').style.display = sched.type === 'monthly' ? '' : 'none';
+  // 定时任务关闭时隐藏其余配置项，仅保留「启用定时任务」开关
+  document.getElementById('schedBody').style.display = sched.enabled ? '' : 'none';
+  renderSchedDirs();
+}
+function collectSched() {
+  return {
+    enabled: sched.enabled,
+    type: sched.type,
+    time: document.getElementById('schedTime').value || '03:00',
+    weekdays: parseSchedWeekdays(document.getElementById('schedWeekdays').value),
+    days: parseSchedDays(document.getElementById('schedDays').value),
+    date: document.getElementById('schedDate').value,
+    dirs: [...document.querySelectorAll('#schedDirs input:checked')].map(i => i.value),
+    keywords: splitSchedList(document.getElementById('schedKeywords').value),
+    mode: sched.mode,
+    sync_tag: sched.syncTag
+  };
+}
+document.getElementById('schedEnabledGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  sched.enabled = v === 'true';
+  renderSched(); markDirty();
+});
+document.getElementById('schedTypeGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  sched.type = v;
+  renderSched(); markDirty();
+});
+document.getElementById('schedModeGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  sched.mode = v;
+  renderSched(); markDirty();
+});
+document.getElementById('schedSyncGroup').addEventListener('click', e => {
+  const v = e.target.dataset.v; if (!v) return;
+  sched.syncTag = v === 'true';
+  renderSched(); markDirty();
+});
+document.getElementById('schedTime').addEventListener('change', e => {
+  sched.time = e.target.value || '03:00'; markDirty();
+});
+document.getElementById('schedDate').addEventListener('change', e => {
+  sched.date = e.target.value; markDirty();
+});
+document.getElementById('schedDays').addEventListener('input', e => {
+  sched.days = parseSchedDays(e.target.value); markDirty();
+});
+document.getElementById('schedDays').addEventListener('change', e => {
+  e.target.value = sched.days.join(',');
+});
+document.getElementById('schedKeywords').addEventListener('input', e => {
+  sched.keywords = splitSchedList(e.target.value); markDirty();
+});
+// 关键字确认后锁定输入框，按钮切换为「取消」以重新编辑
+let schedKeywordsLocked = false;
+const schedKeywordsEl = document.getElementById('schedKeywords');
+const schedKeywordsLockBtn = document.getElementById('schedKeywordsLock');
+function renderSchedKeywordsLock() {
+  schedKeywordsEl.readOnly = schedKeywordsLocked;
+  schedKeywordsLockBtn.textContent = schedKeywordsLocked ? '取消' : '确定';
+}
+schedKeywordsLockBtn.addEventListener('click', () => {
+  schedKeywordsLocked = !schedKeywordsLocked;
+  renderSchedKeywordsLock();
+});
+document.getElementById('schedWeekdays').addEventListener('input', e => {
+  sched.weekdays = parseSchedWeekdays(e.target.value); markDirty();
+});
+document.getElementById('schedWeekdays').addEventListener('change', e => {
+  e.target.value = sched.weekdays.join(',');
+});
+document.getElementById('schedDirs').addEventListener('change', () => {
+  sched.dirs = [...document.querySelectorAll('#schedDirs input:checked')].map(i => i.value);
+  markDirty();
+});
+
+/* ===== 设置：加载与保存 ===== */
+let musicDirs = [];
+let musicDirDisplay = {}; // 原路径→fnOS 语义化显示路径（后端 /api/settings 返回）
+const showDir = d => musicDirDisplay[d] || d;
+function renderMusicDirs() {
+  document.getElementById('musicDirList').innerHTML = musicDirs.map((d, i) =>
+    `<div class="rule"><span style="flex:1;word-break:break-all">${esc(showDir(d))}</span><button type="button" class="danger" data-del-dir="${i}">移除</button></div>`
+  ).join('') || '<span class="muted">尚未添加目录，点击「选择目录」或手动输入路径后点「添加」。</span>';
+}
+// 追加目录（先检查是否已添加过，去重；有重复时提示跳过）
+function addMusicDirs(paths) {
+  const seen = new Set(musicDirs), added = [], dup = [];
+  for (const p of paths) {
+    const t = String(p).trim();
+    if (!t) continue;
+    if (seen.has(t)) { dup.push(t); continue; }
+    seen.add(t); added.push(t);
+  }
+  if (added.length) { musicDirs.push(...added); renderMusicDirs(); renderSchedDirs(); markDirty(); }
+  if (dup.length) toast(`目录已添加过，跳过：${dup.join('、')}`, 'warn');
+}
+document.getElementById('musicDirList').addEventListener('click', e => {
+  const i = e.target.dataset.delDir;
+  if (i === undefined) return;
+  musicDirs.splice(Number(i), 1);
+  renderMusicDirs(); renderSchedDirs(); markDirty();
+});
+document.getElementById('addDirBtn').onclick = () => {
+  addMusicDirs([document.getElementById('musicDirInput').value]);
+  document.getElementById('musicDirInput').value = '';
+};
+document.getElementById('musicDirInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); document.getElementById('addDirBtn').click(); }
+});
+
+function renderModelStatus(s) {
+  const labels = {
+    builtin: '内置模型（可用）',
+    installed: '已安装，校验通过',
+    missing: '未安装',
+    error: '模型文件异常'
+  };
+  const statusEl = document.getElementById('modelStatusText');
+  statusEl.textContent = labels[s.status] || '未知状态';
+  statusEl.className = s.status === 'builtin' || s.status === 'installed' ? 'save-state' : 'muted';
+  const details = [];
+  if (s.message) details.push(s.message);
+  const source = {builtin: '随包内置', upload: '手动上传', download: '自动下载'}[s.source];
+  if (source) details.push('来源：' + source);
+  if (s.sha256) details.push('SHA256：' + s.sha256);
+  document.getElementById('modelStatusDetail').textContent = details.join('；');
+  const times = [];
+  if (s.checksum_mtime) times.push('校验文件时间：' + new Date(Number(s.checksum_mtime)).toLocaleString('zh-CN', {hour12: false}));
+  if (s.installed_at) times.push('安装时间：' + new Date(Number(s.installed_at) * 1000).toLocaleString('zh-CN', {hour12: false}));
+  document.getElementById('modelStatusTimes').textContent = times.join('；');
+}
+async function loadModelStatus() {
+  try { renderModelStatus(await getJSON('api/models/status')); }
+  catch (err) {
+    document.getElementById('modelStatusText').textContent = '状态读取失败';
+    document.getElementById('modelStatusText').className = 'muted';
+    document.getElementById('modelStatusDetail').textContent = err.message;
+    document.getElementById('modelStatusTimes').textContent = '';
+  }
+}
+document.getElementById('downloadModels').onclick = async () => {
+  if (downloadBusy || uploadBusy) return;
+  const btn = document.getElementById('downloadModels');
+  downloadBusy = true;
+  setBtnLoading(btn, '下载校验中…');
+  renderSettingsLock();
+  try {
+    const response = await fetch('api/models/download', {method: 'POST'});
+    if (!response.ok) throw new Error(await response.text());
+    const result = await response.json();
+    renderModelStatus(result.status);
+    toast(result.updated ? '模型已下载、校验并安装，后续识别将使用新模型' : '模型已是最新，无需更新', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  finally { downloadBusy = false; clearBtnLoading(btn); renderSettingsLock(); }
+};
+document.getElementById('uploadModels').onclick = async () => {
+  if (settingsLocked || downloadBusy || uploadBusy) return;
+  const partsInput = document.getElementById('modelParts');
+  const manifestInput = document.getElementById('modelManifest');
+  const parts = [...partsInput.files];
+  const manifest = manifestInput.files[0];
+  if (!parts.length || !manifest) { toast('请选择全部分包文件和分包摘要文件', 'warn'); return; }
+  const form = new FormData();
+  for (const part of parts) form.append('part', part);
+  form.append('manifest', manifest);
+  form.append('checksum_mtime', String(manifest.lastModified));
+  const btn = document.getElementById('uploadModels');
+  uploadBusy = true;
+  setBtnLoading(btn, '上传校验中…');
+  renderSettingsLock();
+  try {
+    const response = await fetch('api/models/upload', {method: 'POST', body: form});
+    if (!response.ok) throw new Error(await response.text());
+    const result = await response.json();
+    renderModelStatus(result.status);
+    partsInput.value = '';
+    manifestInput.value = '';
+    toast(result.updated ? '模型已上传、校验并安装，后续识别将使用新模型' : '模型 SHA256 未变化，无需更新', 'success');
+  } catch (err) { toast(err.message, 'error'); }
+  finally { uploadBusy = false; clearBtnLoading(btn); renderSettingsLock(); }
+};
+
+async function loadSettings() {
+  const s = await getJSON('api/settings');
+  musicDirs = (s.wizard_music_dir || '').split(':').map(t => t.trim()).filter(Boolean);
+  // 目录显示路径映射（原路径→语义化路径；解析失败则按原路径展示）
+  try { musicDirDisplay = JSON.parse(s.music_dirs_display || '{}') || {}; } catch { musicDirDisplay = {}; }
+  // 程序访问权限中已授权的目录直接并入音乐目录（去重，不标脏）
+  for (const d of (s.authorized_music_dirs || '').split(':')) {
+    const t = d.trim();
+    if (t && !musicDirs.includes(t)) musicDirs.push(t);
+  }
+  renderMusicDirs();
+  renderScanDirs();
+  sched = parseSched(s.scheduled_scan);
+  if (!sched.dirs) sched.dirs = musicDirs.slice(); // 首次默认勾选全部音乐目录
+  renderSched();
+  quietRules = parseQuiet(s.quiet_hours);
+  quietMode = quietRules[0]?.type === 'weekly' ? 'weekly' : 'daily';
+  if (quietMode === 'weekly') weekGrid = gridFromRules(quietRules);
+  else quietRules = dedupeDaily(quietRules); // 归一历史遗留的重复按天规则
+  renderQuietRules();
+  syncGenre = s.sync_genre_tag === 'true' ? 'true' : 'false';
+  renderSync();
+  const storedThreshold = parseFloat(s.confidence_threshold || '0.5');
+  const storedPct = Math.round((Number.isFinite(storedThreshold) ? storedThreshold : 0.5) * 100);
+  document.getElementById('confidenceThreshold').value = String(Math.min(90, Math.max(30, storedPct)));
+  const setWeight = (id, raw) => {
+    const v = parseInt(raw, 10);
+    document.getElementById(id).value = Number.isInteger(v) && v >= 1 && v <= 9999 ? String(v) : '1';
+  };
+  setWeight('weightType', s.dim_weight_type);
+  setWeight('weightInstrument', s.dim_weight_instrument);
+  setWeight('weightMood', s.dim_weight_mood);
+  setWeight('weightLanguage', s.dim_weight_language);
+  setWeight('weightRhythm', s.dim_weight_rhythm);
+  document.getElementById('idleTimeout').value = s.worker_idle_timeout || '600';
+  document.getElementById('taskLimit').value = s.max_task_records || '50';
+  document.getElementById('pageSize').value = s.tracks_page_size || '50';
+  const ps = parseInt(s.tracks_page_size, 10);
+  pageSize = Number.isFinite(ps) && ps >= 5 ? ps : 50;
+  const scope = (s.track_lock_scope === undefined ? 'review,delete' : s.track_lock_scope).split(',');
+  lockScope.review = scope.includes('review');
+  lockScope.delete = scope.includes('delete');
+  const lt = parseInt(s.track_lock_timeout, 10);
+  lockTimeout = Number.isFinite(lt) && lt >= 0 ? lt : 900;
+  document.getElementById('lockTimeout').value = s.track_lock_timeout || '900';
+  document.getElementById('lockReview').checked = lockScope.review;
+  document.getElementById('lockDelete').checked = lockScope.delete;
+  renderLock();
+  await loadModelStatus();
+}
+document.getElementById('idleTimeout').addEventListener('input', markDirty);
+document.getElementById('confidenceThreshold').addEventListener('input', markDirty);
+for (const id of ['weightType', 'weightInstrument', 'weightMood', 'weightLanguage', 'weightRhythm']) {
+  document.getElementById(id).addEventListener('input', markDirty);
+}
+document.getElementById('taskLimit').addEventListener('input', markDirty);
+document.getElementById('pageSize').addEventListener('input', markDirty);
+document.getElementById('lockTimeout').addEventListener('input', markDirty);
+document.getElementById('lockReview').addEventListener('change', markDirty);
+document.getElementById('lockDelete').addEventListener('change', markDirty);
+document.getElementById('saveSettings').onclick = async () => {
+  const btn = document.getElementById('saveSettings');
+  const schedCfg = collectSched();
+  if (schedCfg.enabled) {
+    if (!musicDirs.length) { toast('请先在「音乐目录」中添加目录', 'warn'); return; }
+    if (!schedCfg.dirs.length) { toast('请至少选择一个定时任务的扫描目标', 'warn'); return; }
+    if (schedCfg.type === 'weekly' && !schedCfg.weekdays.length) { toast('请填写每周执行日（-6 至 6，0 为周日）', 'warn'); return; }
+    if (schedCfg.type === 'monthly' && !schedCfg.days.length) { toast('请填写每月执行日（0-31 或 -31 至 -1，0 表示月初第 1 日）', 'warn'); return; }
+    if (schedCfg.type === 'once' && !schedCfg.date) { toast('请选择定时任务的执行日期', 'warn'); return; }
+  }
+  const threshold = parseFloat(document.getElementById('confidenceThreshold').value);
+  if (!Number.isInteger(threshold) || threshold < 30 || threshold > 90) {
+    toast('回写置信度门槛需为 30–90 的整数', 'warn');
+    return;
+  }
+  const weights = {};
+  for (const [id, key] of [['weightType', 'dim_weight_type'], ['weightInstrument', 'dim_weight_instrument'],
+    ['weightMood', 'dim_weight_mood'], ['weightLanguage', 'dim_weight_language'],
+    ['weightRhythm', 'dim_weight_rhythm']]) {
+    const v = parseInt(document.getElementById(id).value, 10);
+    if (!Number.isInteger(v) || v < 1 || v > 9999) {
+      toast('维度权重需为 1–9999 的正整数', 'warn');
+      return;
+    }
+    weights[key] = String(v);
+  }
+  setBtnLoading(btn, '保存中…');
+  try {
+    const resp = await postJSON('api/settings', {
+      wizard_music_dir: musicDirs.join(':'),
+      quiet_hours: JSON.stringify(collectQuietRules()),
+      sync_genre_tag: syncGenre,
+      confidence_threshold: (threshold / 100).toFixed(2),
+      ...weights,
+      worker_idle_timeout: document.getElementById('idleTimeout').value,
+      max_task_records: document.getElementById('taskLimit').value,
+      tracks_page_size: document.getElementById('pageSize').value,
+      track_lock_timeout: document.getElementById('lockTimeout').value,
+      track_lock_scope: [
+        document.getElementById('lockReview').checked ? 'review' : '',
+        document.getElementById('lockDelete').checked ? 'delete' : ''
+      ].filter(Boolean).join(','),
+      scheduled_scan: JSON.stringify(schedCfg)
+    });
+    clearDirty();
+    // 保存后刷新目录显示路径映射（新添加目录的语义化路径由后端返回）
+    try { musicDirDisplay = JSON.parse(resp.music_dirs_display || '{}') || {}; } catch { musicDirDisplay = {}; }
+    renderMusicDirs();
+    renderScanDirs(); // 目录保存后才对扫描配置生效
+    renderSched();
+    // 每页条数与锁定范围立即生效
+    const ps = parseInt(document.getElementById('pageSize').value, 10);
+    pageSize = Number.isFinite(ps) && ps >= 5 ? ps : 50;
+    curPage = 1;
+    renderTracksPage();
+    lockScope.review = document.getElementById('lockReview').checked;
+    lockScope.delete = document.getElementById('lockDelete').checked;
+    const lt = parseInt(document.getElementById('lockTimeout').value, 10);
+    lockTimeout = Number.isFinite(lt) && lt >= 0 ? lt : 900;
+    if (!tracksLocked) armLockTimer(); // 自动锁定超时立即按新值生效
+    if (!settingsLocked) armSettingsLockTimer(); else renderSettingsLock();
+    renderLock();
+    document.getElementById('saveHint').className = 'save-state';
+    document.getElementById('saveHint').innerHTML = `${icon('check', 14)}已保存 ${new Date().toLocaleTimeString('zh-CN', {hour12: false})}`;
+    try { await loadData(); }
+    catch (err) { toast('设置已保存，但数据刷新失败：' + err.message, 'warn'); }
+  } catch (err) { toast(err.message, 'error'); }
+  finally { clearBtnLoading(btn); }
+};
+
+/* ===== 设置：fnOS 文件管理选目录 ===== */
+document.getElementById('pickDirBtn').onclick = async () => {
+  const trim = await trimPromise;
+  if (!trim) { toast('仅在 fnOS 桌面内打开本应用时才能调用文件管理选目录，可在上方手动输入路径后点「添加」。', 'warn'); return; }
+  try {
+    const r = await trim.pickUserFile({directory: true, title: '选择音乐目录', sidebarGroup: ['myFiles', 'external']});
+    if (r && r.code && r.code !== 0) { toast('选择目录失败: ' + (r.msg || r.code), 'error'); return; }
+    const paths = r && r.data;
+    if (Array.isArray(paths) && paths.length) addMusicDirs(paths);
+  } catch (err) { toast('选择目录失败: ' + (err && err.message || err), 'error'); }
+};
+
+/* ===== 数据加载（§7.1：分档轮询、single-flight、签名比对与操作保护） ===== */
+let lastHomeSig = null, lastTableSig = null, pollFailing = false;
+let latestTableData = null, pollTrackCount = 0, pollTaskActive = false;
+let pollTimer = 0, dataLoadFlight = null, dataLoadQueued = false;
+function hideSkeleton() {
+  document.querySelectorAll('.skeleton').forEach(el => el.classList.remove('skeleton'));
+}
+function pollIntervalMs() {
+  if (pollTrackCount >= 10000) return pollTaskActive ? 30000 : 120000;
+  if (pollTrackCount >= 2000) return pollTaskActive ? 15000 : 60000;
+  return pollTaskActive ? 8000 : 45000;
+}
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = 0;
+  if (document.hidden) return;
+  pollTimer = setTimeout(() => {
+    pollTimer = 0;
+    loadData().catch(e => {
+      if (!pollFailing) { pollFailing = true; toast(e.message, 'error'); }
+    });
+  }, pollIntervalMs());
+}
+function loadData() {
+  clearTimeout(pollTimer);
+  pollTimer = 0;
+  if (dataLoadFlight) { dataLoadQueued = true; return dataLoadFlight; }
+  dataLoadFlight = (async () => {
+    do {
+      dataLoadQueued = false;
+      await fetchAndRenderData();
+    } while (dataLoadQueued);
+  })().finally(() => {
+    dataLoadFlight = null;
+    dataLoadQueued = false;
+    schedulePoll();
+  });
+  return dataLoadFlight;
+}
+function renderLatestTable() {
+  if (!latestTableData || reviewHoverBtn || isModalOpen() || gridDrag) return;
+  const d = latestTableData;
+  renderTracks(d.trackList, d.fileList);
+  renderTasks(d.taskList, d.currentTask);
+  lastTableSig = d.sig;
+  pendingVerifyRender = false;
+}
+async function fetchAndRenderData() {
+  const [tracks, files, tasks, current] = await Promise.all([
+    getJSON('api/tracks'), getJSON('api/files'), getJSON('api/tasks'), getJSON('api/tasks/current')
+  ]);
+  pollFailing = false;
+  const trackList = tracks || [], fileList = files || [], taskList = tasks || [], currentTask = current || {};
+  pollTrackCount = trackList.length;
+  pollTaskActive = taskList.some(t => t.status === 'queued' || t.status === 'running');
+  const homeSig = JSON.stringify([trackList, taskList]);
+  if (homeSig !== lastHomeSig) { renderHome(trackList, taskList); lastHomeSig = homeSig; }
+  const tableSig = JSON.stringify([trackList, fileList, taskList, currentTask]);
+  latestTableData = {sig: tableSig, trackList, fileList, taskList, currentTask};
+  // 弹窗、拖拽或改判悬停时保留最新数据，但不重建表格，避免打断用户操作
+  if (tableSig !== lastTableSig && !isModalOpen() && !gridDrag && !reviewHoverBtn) renderLatestTable();
+  hideSkeleton();
+  verifyCurrentPage(); // 曲目页可见时按需校验当前页真实标签状态
+}
+document.getElementById('refreshBtn').onclick = () => loadData().catch(e => toast(e.message, 'error'));
+(async () => {
+  try { await loadSettings(); await loadData(); }
+  catch (e) { toast(e.message, 'error'); }
+  finally { hideSkeleton(); }
+})();
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('doc-hidden', document.hidden); // v1.54：文档后台时暂停试听音符动画
+  if (document.hidden) { clearTimeout(pollTimer); pollTimer = 0; }
+  else loadData().catch(() => {});
+});
+</script>
+</body>
+</html>

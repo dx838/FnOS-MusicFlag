@@ -1,0 +1,71 @@
+/* 设置锁定：锁定时整块配置只读（含键盘），解锁后可修改 */
+.settings-body { border:0; margin:0; padding:0; min-width:0; }
+.settings-body[disabled] { pointer-events:none; }
+/* 只读发布页链接始终可点击/键盘跳转（面板 06 在 fieldset 外，§6.5、v1.38/v1.39） */
+.model-source-links a { color:var(--accent); text-decoration:underline; text-underline-offset:2px; }
+.model-source-links a:hover { color:var(--focus); }
+
+/* 模型分包文件选择：原生「选择文件」按钮与文件名在 36px 输入框内垂直居中（§5.2、§6.5，v1.40） */
+#modelParts, #modelManifest { height:36px; padding:4px 10px; line-height:26px; }
+
+/* 设置页数值输入居中（§5.2，v1.49）：短数字值居中显示，长文本（路径/关键字）仍左对齐，date/time 不变 */
+#pageSize, #lockTimeout, #idleTimeout, #taskLimit,
+#confidenceThreshold, #weightType, #weightInstrument, #weightMood, #weightLanguage, #weightRhythm,
+#schedWeekdays, #schedDays { text-align:center; }
+/* input-suffix 右侧单位占位 34px：左内距对称补足并加宽输入框，数值落在可见框中心不偏左 */
+#pageSize, #lockTimeout, #idleTimeout, #taskLimit { padding-left:34px; width:110px; }
+
+#modelParts::file-selector-button, #modelManifest::file-selector-button {
+  height:26px; margin-right:8px; vertical-align:middle;
+  border:1px solid var(--border-strong); border-radius:6px;
+  background:var(--surface-2); color:var(--text-2); font:12px/24px var(--font-sans);
+  cursor:pointer;
+}
+#modelParts:disabled::file-selector-button, #modelManifest:disabled::file-selector-button { color:var(--text-3); cursor:not-allowed; }
+/* 「选择文件」按钮 hover 反馈（§5.2 v1.51）：未禁用时悬停高亮；锁定禁用态无 hover */
+#modelParts:not(:disabled)::file-selector-button:hover, #modelManifest:not(:disabled)::file-selector-button:hover { border-color:var(--accent); color:var(--accent); background:var(--surface-3); }
+
+/* 静默规则（按天） */
+.rule { display:flex; gap:10px; align-items:center; flex-wrap:wrap; padding:10px 12px; background:var(--surface-2); border:1px solid var(--border); border-radius:10px; margin-bottom:8px; }
+.rule label { display:inline-flex; align-items:center; gap:6px; margin:0; font-size:12px; color:var(--text-2); }
+.rule button.danger { height:30px; padding:0 10px; font-size:12px; margin-left:auto; }
+
+/* 周时段网格（§5.9） */
+.grid-wrap { overflow:auto; padding:4px; user-select:none; -webkit-user-select:none; max-height:min(62vh, 640px); }
+table.grid { border-collapse:separate; border-spacing:2px; min-width:560px; }
+table.grid thead th { position:sticky; top:0; z-index:2; background:var(--surface); font-size:12px; font-weight:600; color:var(--text-2); padding:4px 2px; }
+table.grid th.hlabel { font-size:11px; color:var(--text-3); font-weight:400; padding:2px 6px; width:52px; text-align:right; font-family:var(--font-mono); font-variant-numeric:tabular-nums; opacity:.7; }
+table.grid th.hlabel.major { color:var(--text-2); font-weight:600; opacity:1; }
+/* 当日列头高亮（§5.9 可选 P2）：标出今天对应的星期列 */
+table.grid thead th.today { color:var(--accent); background:var(--accent-weak); box-shadow:inset 0 -2px var(--accent); }
+table.grid td.cell {
+  width:30px; height:18px; min-width:30px; padding:0; cursor:pointer;
+  border:1px solid var(--border); border-radius:3px; background:var(--surface-2);
+  transition:background .12s ease, box-shadow .12s ease, border-color .12s ease;
+}
+table.grid td.cell:hover { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-weak); }
+table.grid td.cell.on { background:var(--mf-grad); border-color:transparent; box-shadow:inset 0 0 0 1px rgba(255,255,255,.35); }
+.dragging .cell { cursor:crosshair; }
+.dragging td.cell.on { outline:1px dashed rgba(255,255,255,.7); outline-offset:-2px; }
+.grid-legend { display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:8px; font-size:12px; color:var(--text-3); }
+.lg { display:inline-flex; align-items:center; gap:6px; }
+.lg::before { content:''; width:14px; height:10px; border-radius:3px; }
+.lg-off::before { background:var(--surface-3); border:1px solid var(--border); }
+.lg-on::before { background:var(--mf-grad); }
+
+/* 保存条（§6.5） */
+.savebar {
+  position:sticky; top:56px; z-index:90;
+  display:flex; align-items:center; gap:14px; flex-wrap:wrap;
+  background:var(--surface); border:1px solid var(--border); border-radius:var(--r-card);
+  padding:12px 16px; margin-bottom:16px; box-shadow:var(--shadow-card);
+}
+.savebar .btn-lg { min-width:110px; }
+/* 锁定按钮与保存按钮靠右，左侧仅保留说明与未保存指示 */
+.savebar #settingsLockBtn { margin-left:auto; }
+.savebar #saveSettings { margin-left:8px; }
+.dirty-dot { display:none; align-items:center; gap:6px; font-size:12px; color:var(--warn); }
+.dirty-dot i { width:8px; height:8px; border-radius:50%; background:var(--warn); }
+.savebar.dirty .dirty-dot { display:inline-flex; }
+.save-state { display:inline-flex; align-items:center; gap:4px; font-size:12px; }
+.save-state:not(.muted) { color:var(--ok); }

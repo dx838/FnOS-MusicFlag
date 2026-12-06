@@ -1,0 +1,97 @@
+/* ===== 基础 ===== */
+* { box-sizing:border-box; }
+/* hidden 属性始终生效，避免 .helper 等显式 display 值盖掉 UA 的 display:none */
+[hidden] { display:none !important; }
+html { scrollbar-color:var(--border-strong) transparent; scrollbar-width:thin; }
+::-webkit-scrollbar { width:10px; height:10px; }
+::-webkit-scrollbar-thumb { background:var(--border-strong); border:2px solid var(--surface); border-radius:999px; }
+::-webkit-scrollbar-thumb:hover { background:var(--text-3); }
+::-webkit-scrollbar-track { background:transparent; }
+::selection { background:rgba(72,75,222,.22); color:var(--text); }
+body { margin:0; font:14px/1.5 var(--font-sans); background:var(--bg); color:var(--text); overflow-x:hidden; }
+/* 焦点环（§4.7 v1.68）：不得在 :focus-visible 上写 border-radius:inherit——inherit 取父元素圆角而非元素
+   自身圆角，会使获得焦点的按钮（点击后的 loading/播放/高亮态、弹窗按钮等）整体变矩形；outline 按元素自身 border-radius 绘制即可 */
+:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+input:focus-visible, select:focus-visible { outline:none; }
+svg { pointer-events:none; }
+h2 { margin:0; font-size:15px; font-weight:600; letter-spacing:.2px; }
+.muted { color:var(--text-3); }
+.ok { color:var(--ok); } .warn { color:var(--warn); }
+.mono, .num-cell { font-family:var(--font-mono); font-variant-numeric:tabular-nums; }
+.num-cell { text-align:right; white-space:nowrap; }
+.danger { color:var(--danger); }
+
+@keyframes mf-spin { to { transform:rotate(360deg); } }
+@keyframes mf-shimmer { to { background-position:-200% 0; } }
+@keyframes mf-page { from { opacity:0; transform:translateY(6px); } }
+@keyframes mf-in { from { opacity:0; transform:translateY(6px); } }
+@keyframes mf-sweep { to { transform:translateX(100%); } }
+@keyframes mf-bar-flow { to { background-position:56px 0, 0 0; } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important; transition-duration:.01ms !important; scroll-behavior:auto !important; }
+}
+
+/* ===== 按钮（§5.1） ===== */
+button {
+  border:0; cursor:pointer; font:inherit; border-radius:var(--r-btn);
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  height:36px; padding:0 14px; font-size:13px; font-weight:500;
+  color:var(--text-2); background:transparent;
+  transition:background-color .15s ease, border-color .15s ease, color .15s ease, transform .15s ease, box-shadow .15s ease, filter .15s ease;
+}
+button:disabled { opacity:.45; filter:grayscale(.5); cursor:not-allowed; transform:none; box-shadow:none; }
+/* 按压反馈（§5.1 v1.51）：所有可点按钮按下缩放，让「按下去」可感知；禁用态不缩放 */
+button:active:not(:disabled) { transform:scale(.97); }
+button.primary { background:var(--mf-grad-btn); color:#fff; font-weight:600; padding:0 16px; box-shadow:0 4px 12px rgba(228,15,98,.22); }
+button.primary:hover:not(:disabled) { filter:brightness(1.06); transform:translateY(-1px); }
+button.primary:active:not(:disabled) { filter:brightness(.96); transform:translateY(0) scale(.97); }
+button.secondary { background:var(--surface); border:1px solid var(--border-strong); color:var(--text-2); }
+button.secondary:hover:not(:disabled) { border-color:var(--accent); color:var(--accent); background:var(--surface-2); }
+button.secondary:active:not(:disabled) { background:var(--surface-3); }
+button.danger { color:var(--danger); background:transparent; border:1px solid rgba(180,35,24,.4); border-color:color-mix(in srgb, var(--danger) 40%, transparent); }
+button.danger:hover:not(:disabled) { background:var(--danger-bg); }
+.danger-solid { background:#B42318; color:#fff; font-weight:600; }
+:root[data-theme="dark"] .danger-solid { background:#DC2626; }
+.danger-solid:hover:not(:disabled) { filter:brightness(1.08); }
+.btn-ghost { background:transparent; color:var(--text-2); }
+.btn-ghost:hover:not(:disabled) { background:var(--surface-2); }
+.btn-ghost:active:not(:disabled) { background:var(--surface-3); }
+button.icon-btn { width:32px; height:32px; padding:0; border-radius:10px; }
+button.icon-btn:hover:not(:disabled) { background:var(--surface-2); color:var(--text); }
+button.icon-btn:active:not(:disabled) { background:var(--surface-3); }
+.btn-lg { height:40px; padding:0 18px; font-size:14px; }
+button.loading::before {
+  content:''; width:14px; height:14px; flex:none; border-radius:50%;
+  border:2px solid rgba(255,255,255,.4); border-top-color:#fff; animation:mf-spin .8s linear infinite;
+}
+.spinner { width:14px; height:14px; flex:none; border-radius:50%; border:2px solid rgba(255,255,255,.4); border-top-color:#fff; animation:mf-spin .8s linear infinite; display:inline-block; }
+
+/* ===== 头部（§6.1） ===== */
+header {
+  position:sticky; top:0; z-index:100;
+  display:flex; align-items:center; gap:16px; padding:0 20px; height:56px;
+  background:var(--surface);
+  background:color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter:blur(12px) saturate(1.2); -webkit-backdrop-filter:blur(12px) saturate(1.2);
+  border-bottom:1px solid var(--border);
+}
+.brand { display:flex; align-items:center; gap:10px; min-width:0; }
+.brand-logo { width:32px; height:32px; border-radius:8px; object-fit:contain; flex:none; box-shadow:0 2px 8px rgba(238,21,111,.22); outline:1px solid rgba(255,255,255,.55); outline-offset:-1px; }
+.brand-text { min-width:0; }
+.brand-text h1 { font-size:15px; font-weight:700; margin:0; line-height:1.25; color:var(--text); letter-spacing:.2px; }
+.brand-sub { font-size:11px; color:var(--text-3); white-space:nowrap; }
+nav { display:flex; gap:4px; flex:1; min-width:0; }
+nav button { height:34px; padding:0 12px; border-radius:9px; font-size:13px; color:var(--text-2); background:transparent; white-space:nowrap; position:relative; }
+nav button:hover { background:var(--surface-2); }
+nav button.active { background:var(--accent-weak); color:var(--accent); font-weight:600; }
+nav button.active::after { content:''; position:absolute; left:10px; right:10px; bottom:3px; height:2px; border-radius:2px; background:var(--mf-grad-soft); }
+/* 头部右侧动作区（top-actions）：与表格操作列 .actions 区分，避免 display:flex 污染 td */
+.top-actions { display:flex; align-items:center; gap:8px; }
+
+/* 工具提示（§5.8） */
+[data-tip] { position:relative; }
+[data-tip]:hover::after, [data-tip]:focus-visible::after {
+  content:attr(data-tip); position:absolute; top:calc(100% + 6px); right:0;
+  background:var(--surface-3); color:var(--text); font-size:12px; padding:4px 8px;
+  border-radius:6px; white-space:nowrap; z-index:900; box-shadow:var(--shadow-pop); pointer-events:none;
+}

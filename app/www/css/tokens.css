@@ -1,0 +1,51 @@
+/* ===== 设计令牌（GUI规范.md §3） ===== */
+:root {
+  --mf-orange:#F78719; --mf-orange-2:#FA993C; --mf-orange-3:#FBB870;
+  --mf-pink:#EE156F; --mf-pink-deep:#E50F62; --mf-violet:#6D37CA;
+  --mf-indigo:#484BDE; --mf-indigo-deep:#464ADA; --mf-cyan:#7CC0E8;
+  --mf-grad-brand:linear-gradient(135deg,#F9A03D 0%,#EE156F 46%,#484BDE 100%);
+  --mf-grad-brand-dk:linear-gradient(135deg,#F9A03D 0%,#F03D86 46%,#6D6BFF 100%);
+  --mf-grad-cta:linear-gradient(135deg,#C2560B 0%,#C40E58 50%,#3639C4 100%);
+  --mf-grad-cta-dk:linear-gradient(135deg,#C2560B 0%,#D9306E 50%,#4B4BE0 100%);
+  --mf-grad-soft:linear-gradient(90deg,rgba(247,135,25,.55),rgba(238,21,111,.55),rgba(72,75,222,.55));
+  --mf-grad:var(--mf-grad-brand);
+  --mf-grad-btn:var(--mf-grad-cta);
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:20px; --sp-6:24px; --sp-7:32px;
+  --r-input:8px; --r-btn:10px; --r-card:14px; --r-hero:18px;
+  --font-sans:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei","Noto Sans CJK SC","Source Han Sans SC",sans-serif;
+  --font-mono:ui-monospace,"SFMono-Regular","JetBrains Mono",Consolas,"Liberation Mono",monospace;
+}
+:root[data-theme="light"] {
+  color-scheme:light;
+  --bg:#EDEFF5; --surface:#FFFFFF; --surface-2:#E7EAF2; --surface-3:#DBE0EB;
+  --border:#CBD2E0; --border-strong:#848FA6;
+  --text:#1B2030; --text-2:#4A5266; --text-3:#626C80;
+  --accent:#484BDE; --accent-weak:#DFE0F8; --focus:#484BDE; --track:#DBE0EB;
+  --row-line:rgba(27,32,48,.12);
+  --shadow-card:0 1px 3px rgba(27,32,48,.08),0 8px 24px rgba(27,32,48,.10);
+  --shadow-pop:0 12px 32px rgba(27,32,48,.16);
+  --scrim:rgba(11,13,24,.55);
+  --ok:#147A52; --ok-bg:#CFEBDE; --warn:#8A5A00; --warn-bg:#F8E6B8;
+  --danger:#B42318; --danger-bg:#F9D9D5; --info:#3B3EA8; --info-bg:#DCDCF6;
+  --neutral:#3F4A5A; --neutral-bg:#DDE2EC;
+  --acc-orange:#F78719; --acc-warn:#E5A50A; --acc-ok:#1F9D6B;
+  --acc-violet:#6D37CA; --acc-indigo:#484BDE; --acc-danger:#E23B2E;
+}
+:root[data-theme="dark"] {
+  color-scheme:dark;
+  --bg:#0F111A; --surface:#171A27; --surface-2:#1E2233; --surface-3:#262B40;
+  --border:#2C3247; --border-strong:#3B4360;
+  --text:#EEF0F8; --text-2:#C2C8DA; --text-3:#969FB8;
+  --accent:#8E8CFF; --accent-weak:rgba(142,140,255,.14); --focus:#A5A3FF; --track:#262B40;
+  --row-line:rgba(255,255,255,.075);
+  --shadow-card:0 1px 2px rgba(0,0,0,.30),0 8px 24px rgba(0,0,0,.36);
+  --shadow-pop:0 16px 40px rgba(0,0,0,.55);
+  --scrim:rgba(5,6,12,.68);
+  --ok:#4ADE9B; --ok-bg:rgba(74,222,155,.14); --warn:#FBBF5C; --warn-bg:rgba(251,191,92,.14);
+  --danger:#F87171; --danger-bg:rgba(248,113,113,.14); --info:#8E8CFF; --info-bg:rgba(142,140,255,.14);
+  --neutral:#969FB8; --neutral-bg:rgba(150,159,184,.14);
+  --acc-orange:#F78719; --acc-warn:#FBBF5C; --acc-ok:#4ADE9B;
+  --acc-violet:#B58BFF; --acc-indigo:#8E8CFF; --acc-danger:#F87171;
+  --mf-grad:var(--mf-grad-brand-dk);
+  --mf-grad-btn:var(--mf-grad-cta-dk);
+}
