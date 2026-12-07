@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -20,15 +21,19 @@ const (
 	trimTimeout = 5 * time.Second
 	// 显示路径缓存有效期：路径重命名/授权变化不频繁，避免每次列表请求都过网关
 	trimCacheTTL = 10 * time.Minute
+	// 网关故障时按 Display 调用频次刷日志会淹掉其他信息，限流为每 10 分钟一条
+	trimWarnInterval = 10 * time.Minute
 )
 
 // SemanticPaths 把 /vol1/... 真实路径转换为用户可见的语义化路径（fnOS
 // trim.file.convertPath）。fnOS 网关不可用（非 fnOS 环境、无 scope、无
 // token）时回退为原路径，保证本地调试不受影响。
 type SemanticPaths struct {
-	mu    sync.Mutex
-	cache map[string]trimEntry
-	http  *http.Client
+	mu          sync.Mutex
+	cache       map[string]trimEntry
+	http        *http.Client
+	tokenWarned bool
+	warnUntil   time.Time
 }
 
 type trimEntry struct {
@@ -85,10 +90,29 @@ func (sp *SemanticPaths) Display(paths []string) map[string]string {
 	return out
 }
 
+// warnThrottled 限流输出网关故障日志：同类失败反复发生时每 10 分钟最多一条。
+func (sp *SemanticPaths) warnThrottled(format string, args ...any) {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.warnUntil.After(time.Now()) {
+		return
+	}
+	sp.warnUntil = time.Now().Add(trimWarnInterval)
+	log.Printf("trimapi: "+format, args...)
+}
+
 func (sp *SemanticPaths) convert(paths []string) map[string]string {
 	token := os.Getenv("TRIM_API_TOKEN")
 	appName := os.Getenv("TRIM_APPNAME")
 	if token == "" || appName == "" {
+		// 非 fnOS 环境属正常回退，只警告一次，避免刷屏
+		sp.mu.Lock()
+		warned := sp.tokenWarned
+		sp.tokenWarned = true
+		sp.mu.Unlock()
+		if !warned {
+			log.Printf("trimapi: TRIM_API_TOKEN/TRIM_APPNAME 未设置，显示路径使用原路径")
+		}
 		return nil
 	}
 	language := os.Getenv("TRIM_SYS_LANGUAGE")
@@ -102,16 +126,19 @@ func (sp *SemanticPaths) convert(paths []string) map[string]string {
 		"data":    map[string]any{"path": paths, "language": language},
 	})
 	if err != nil {
+		sp.warnThrottled("构造请求失败: %v", err)
 		return nil
 	}
 	req, err := http.NewRequest(http.MethodPost, trimAPIURL, bytes.NewReader(body))
 	if err != nil {
+		sp.warnThrottled("构造请求失败: %v", err)
 		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := sp.http.Do(req)
 	if err != nil {
+		sp.warnThrottled("请求失败: %v", err)
 		return nil
 	}
 	defer resp.Body.Close()
@@ -119,7 +146,12 @@ func (sp *SemanticPaths) convert(paths []string) map[string]string {
 		Code int             `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil || envelope.Code != 0 {
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		sp.warnThrottled("响应解析失败: %v", err)
+		return nil
+	}
+	if envelope.Code != 0 {
+		sp.warnThrottled("错误码 %d", envelope.Code)
 		return nil
 	}
 	// data 兼容两种形态：{"result":[{path,semanticPath}]} 或直接为数组
@@ -136,6 +168,7 @@ func (sp *SemanticPaths) convert(paths []string) map[string]string {
 	if err := json.Unmarshal(envelope.Data, &payload); err == nil && payload.Result != nil {
 		items = payload.Result
 	} else if err := json.Unmarshal(envelope.Data, &items); err != nil {
+		sp.warnThrottled("数据解析失败: %v", err)
 		return nil
 	}
 	out := make(map[string]string, len(items))

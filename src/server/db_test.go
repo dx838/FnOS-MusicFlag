@@ -5,6 +5,7 @@ import (
 	"math"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func testConfidence(value float64) *float64 {
@@ -279,5 +280,36 @@ func TestApplyReviewClearsDimensionConfidence(t *testing.T) {
 		if value != nil {
 			t.Errorf("dc_%s = %v, want NULL", name, *value)
 		}
+	}
+}
+
+func TestListPendingReviewWritebacks(t *testing.T) {
+	store := openTestStore(t)
+	pending := Track{FileID: "track-pending", AudioHash: "hash-1", FilePath: "/music/a.flac"}
+	reviewed := Track{FileID: "track-reviewed", AudioHash: "hash-2", FilePath: "/music/b.flac"}
+	auto := Track{FileID: "track-auto", AudioHash: "hash-3", FilePath: "/music/c.flac"}
+	for _, tr := range []Track{pending, reviewed, auto} {
+		if err := store.UpsertTrack(tr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 改判未回写：tagged_at 仍为 0
+	if err := store.ApplyReview(pending.FileID, map[string]string{"mood": "happy"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// 改判且已回写：tagged_at 晚于 updated_at
+	if err := store.ApplyReview(reviewed.FileID, map[string]string{"mood": "sad"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTaggedAt(reviewed.FileID, time.Now().Unix()+1); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := store.ListPendingReviewWritebacks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != pending.FileID {
+		t.Fatalf("pending ids = %v, want [%s]", ids, pending.FileID)
 	}
 }

@@ -96,4 +96,5 @@ INSERT OR IGNORE INTO settings(key, value) VALUES
     ('dim_weight_mood', '1'),
     ('dim_weight_language', '1'),
     ('dim_weight_rhythm', '1'),
-    ('max_task_records', '50');
+    ('max_task_records', '50'),
+    ('scan_max_depth', '6');

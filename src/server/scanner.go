@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,6 +32,10 @@ type Scanner struct {
 	FFMPEG      string
 	ModelsDir   string
 	SyncTag     bool
+	// MaxDepth 为扫描目录时从根目录往下允许进入的最大子目录层数（根目录本身
+	// 不计入）；超出层数的子目录不再遍历，防止目录嵌套过深拖慢扫描。
+	// 非法或越界时回退默认 6。
+	MaxDepth int
 	// ConfidenceThreshold 为分类置信度门槛：低于该值标记待复核且不回写；
 	// 零值或越界时回退默认 0.5。
 	ConfidenceThreshold float64
@@ -44,6 +49,8 @@ type Scanner struct {
 	verifyWorker *Worker
 	// verifyInFlight 去重正在异步校验的 file_id，避免重复读取文件标签。
 	verifyInFlight sync.Map
+	// reviewInFlight 去重正在后台回写的 file_id，避免人工改判保存后重复写标签。
+	reviewInFlight sync.Map
 }
 
 // SetVerifyWorker 注入标签校验专用 worker。
@@ -128,6 +135,18 @@ func labelUnlessFault(label string, confidences map[string]float64, key string) 
 	return label
 }
 
+// ScanMaxDepthDefault 为扫描最大层数的默认值。
+const ScanMaxDepthDefault = 6
+
+// ParseScanMaxDepth 解析扫描最大层数设置；非法或超出 1–20 时回退默认 6。
+func ParseScanMaxDepth(raw string) int {
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 1 || v > 20 {
+		return ScanMaxDepthDefault
+	}
+	return v
+}
+
 // Confidence 按有效维度计算加权平均综合置信度。
 // 纯音乐语言保存为负数，计算时先换算为 1 + value；缺失维度与其权重都不参与。
 // 故障值（0 / 100% / -100%）按 0 分计入，权重仍保留在分母中。
@@ -192,7 +211,7 @@ func pathWithin(child, parent string) bool {
 // resolveScanDirs keeps requested targets within the configured music dirs.
 func resolveScanDirs(requested, configured []string) ([]string, error) {
 	if len(configured) == 0 {
-		return nil, errors.New("尚未设置音乐目录，请先在「设置」页添加目录并保存")
+		return nil, ErrUser(http.StatusBadRequest, "尚未设置音乐目录，请先在「设置」页添加目录并保存")
 	}
 	if len(requested) == 0 {
 		return configured, nil
@@ -208,7 +227,7 @@ func resolveScanDirs(requested, configured []string) ([]string, error) {
 			}
 		}
 		if !ok {
-			return nil, fmt.Errorf("无法扫描 %s：该目录未获得访问授权或未保存为音乐目录，请在「设置」页通过「选择目录」添加并保存，必要时重启应用使授权生效", r)
+			return nil, ErrUser(http.StatusBadRequest, "无法扫描 %s：该目录未获得访问授权或未保存为音乐目录，请在「设置」页通过「选择目录」添加并保存，必要时重启应用使授权生效", r)
 		}
 		out = append(out, r)
 	}
@@ -333,18 +352,23 @@ func RemoveDirIfEmpty(dir string, musicRoots []string) (bool, error) {
 func scanWalkErr(path string, err error) error {
 	switch {
 	case errors.Is(err, fs.ErrPermission):
-		return fmt.Errorf("没有权限访问 %s：请检查 fnOS 是否已授权本应用访问该目录，可在「设置」页通过「选择目录」重新添加并保存，必要时重启应用使授权生效", path)
+		return ErrUser(http.StatusForbidden, "没有权限访问 %s：请检查 fnOS 是否已授权本应用访问该目录，可在「设置」页通过「选择目录」重新添加并保存，必要时重启应用使授权生效", path)
 	case errors.Is(err, fs.ErrNotExist):
-		return fmt.Errorf("目录不存在或已被移除：%s，请检查「设置」页的音乐目录配置", path)
+		return ErrUser(http.StatusBadRequest, "目录不存在或已被移除：%s，请检查「设置」页的音乐目录配置", path)
 	}
-	return fmt.Errorf("无法访问 %s：%v", path, err)
+	return ErrUser(http.StatusBadRequest, "无法访问 %s：%v", path, err)
 }
 
 // CollectFiles walks configured directories and returns supported audio paths.
 // Only audio files paired with a same-named .lrc file or image file are collected.
 // Keywords match any part of the path relative to its scanned root, so they can
 // target a directory name as well as a file name (case-insensitive).
-func CollectFiles(dirs, keywords []string) ([]string, error) {
+// maxDepth 限定从根目录往下允许进入的最大子目录层数（根目录不计入）；
+// 超出层数的子目录整棵跳过，非法值按默认 6 处理。
+func CollectFiles(dirs, keywords []string, maxDepth int) ([]string, error) {
+	if maxDepth < 1 || maxDepth > 20 {
+		maxDepth = ScanMaxDepthDefault
+	}
 	keys := normalizeKeywords(keywords)
 	var out []string
 	for _, dir := range dirs {
@@ -353,20 +377,46 @@ func CollectFiles(dirs, keywords []string) ([]string, error) {
 		}
 		root := filepath.Clean(dir)
 		stems := map[string]bool{}
+		// stemsDir 记录 stems 当前对应的目录：WalkDir 深度优先遍历会在处理
+		// 本目录文件之前先下钻子目录，不能只靠访问目录时刷新配对信息，
+		// 否则音频会拿错别目录的配对结果而漏扫。
+		stemsDir := ""
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return scanWalkErr(path, err)
 			}
+			// dirDepth：目录相对根目录的层数，根目录为 0
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				rel = path
+			}
+			dirDepth := 0
+			if rel != "." {
+				dirDepth = strings.Count(rel, string(filepath.Separator)) + 1
+			}
 			if d.IsDir() {
+				if dirDepth > maxDepth {
+					// 子目录已超出允许层数，整棵跳过
+					return fs.SkipDir
+				}
 				var sErr error
 				stems, sErr = sidecarStems(path)
 				if sErr != nil {
 					return scanWalkErr(path, sErr)
 				}
+				stemsDir = path
 				return nil
 			}
 			if !audioExts[strings.ToLower(filepath.Ext(path))] {
 				return nil
+			}
+			if fileDir := filepath.Dir(path); fileDir != stemsDir {
+				var sErr error
+				stems, sErr = sidecarStems(fileDir)
+				if sErr != nil {
+					return scanWalkErr(path, sErr)
+				}
+				stemsDir = fileDir
 			}
 			if !stems[strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))] {
 				return nil
@@ -412,15 +462,15 @@ func (s *Scanner) EnqueueScan(opts ScanOptions) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	paths, err := CollectFiles(dirs, keys)
+	paths, err := CollectFiles(dirs, keys, s.MaxDepth)
 	if err != nil {
 		return 0, err
 	}
 	if len(paths) == 0 {
 		if len(keys) > 0 {
-			return 0, errors.New("关键字未匹配到可识别的音频文件，请调整关键字或目录")
+			return 0, ErrUser(http.StatusBadRequest, "关键字未匹配到可识别的音频文件，请调整关键字或目录")
 		}
-		return 0, errors.New("目标文件夹中未找到可识别的音频文件，请检查目录配置")
+		return 0, ErrUser(http.StatusBadRequest, "目标文件夹中未找到可识别的音频文件，请检查目录配置")
 	}
 	taskID, err := s.Store.CreateTaskWithParams("scan", string(params))
 	if err != nil {
@@ -540,8 +590,12 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 			track.FilePath = path
 			track.FileSize = stat.Size()
 			track.Mtime = stat.ModTime().Unix()
-			_ = s.Store.UpsertTrack(track)
-			_ = s.Store.UpsertFile(path, track.FileID, md5, stat.Size(), stat.ModTime().Unix())
+			// 刷新失败不终止任务，但必须留痕：元数据过期会让下次扫描重复识别
+			if err := s.Store.UpsertTrack(track); err != nil {
+				log.Printf("task %d#%d refresh track: %v", item.TaskID, item.Seq, err)
+			} else if err := s.Store.UpsertFile(path, track.FileID, md5, stat.Size(), stat.ModTime().Unix()); err != nil {
+				log.Printf("task %d#%d refresh file: %v", item.TaskID, item.Seq, err)
+			}
 		}
 		// 改判曲目视为人工已确认，开启回写时补写尚未写入的标签
 		if syncTag && (track.TaggedAt == 0 || track.UpdatedAt > track.TaggedAt) {
@@ -672,7 +726,9 @@ func (s *Scanner) writeBackTags(path string, track Track, otherGenre []string) e
 	}
 	if len(resp.OriginalGenre) > 0 {
 		raw, _ := json.Marshal(resp.OriginalGenre)
-		_ = s.Store.BackupGenre(track.FileID, fileFormat(path), string(raw))
+		if err := s.Store.BackupGenre(track.FileID, fileFormat(path), string(raw)); err != nil {
+			log.Printf("backup genre %s: %v", track.FileID, err)
+		}
 	}
 	track.TaggedAt = time.Now().Unix()
 	track.OtherGenre = resp.OtherGenre
@@ -685,7 +741,9 @@ func (s *Scanner) writeBackTags(path string, track Track, otherGenre []string) e
 			}
 			_ = f.Close()
 		}
-		_ = s.Store.UpsertFile(path, track.FileID, track.MD5, track.FileSize, track.Mtime)
+		if err := s.Store.UpsertFile(path, track.FileID, track.MD5, track.FileSize, track.Mtime); err != nil {
+			log.Printf("refresh cache %s: %v", track.FileID, err)
+		}
 	}
 	if err := s.Store.SetManagedGenre(path, resp.ManagedGenre); err != nil {
 		return err
@@ -720,10 +778,10 @@ func (s *Scanner) ReadOtherGenre(fileID string) ([]string, error) {
 		return nil, err
 	}
 	if track.FilePath == "" {
-		return nil, errors.New("曲目缺少文件路径，无法读取标签")
+		return nil, ErrUser(http.StatusBadRequest, "曲目缺少文件路径，无法读取标签")
 	}
 	if !s.pathAllowed(track.FilePath) {
-		return nil, fmt.Errorf("文件不在音乐目录内，拒绝读取标签: %s", track.FilePath)
+		return nil, ErrUser(http.StatusForbidden, "文件不在音乐目录内，拒绝读取标签: %s", track.FilePath)
 	}
 	resp, err := s.Worker.Call(map[string]any{
 		"cmd":        "read_tags",
@@ -751,12 +809,75 @@ func (s *Scanner) WriteBackReviewed(fileID string, otherGenre []string) error {
 		return err
 	}
 	if track.FilePath == "" {
-		return errors.New("曲目缺少文件路径，无法回写标签")
+		return ErrUser(http.StatusBadRequest, "曲目缺少文件路径，无法回写标签")
 	}
 	if !s.pathAllowed(track.FilePath) {
-		return fmt.Errorf("文件不在音乐目录内，拒绝回写标签: %s", track.FilePath)
+		return ErrUser(http.StatusForbidden, "文件不在音乐目录内，拒绝回写标签: %s", track.FilePath)
 	}
+	// 回写前以可写方式预检文件：提前识别文件不存在/被移动、无写权限或被占用
+	// 等异常，给出明确中文提示，不必等 worker 报英文原始异常
+	f, err := os.OpenFile(track.FilePath, os.O_RDWR, 0)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ErrUser(http.StatusConflict, "文件不存在或已被移动，无法回写标签: %s", track.FilePath)
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return ErrUser(http.StatusForbidden, "没有文件写权限，无法回写标签: %s", track.FilePath)
+		}
+		return ErrUser(http.StatusConflict, "文件当前不可写（可能被占用），无法回写标签: %s", track.FilePath)
+	}
+	_ = f.Close()
 	return s.writeBackTags(track.FilePath, track, otherGenre)
+}
+
+// RecoverPendingReviews 在启动时补写上次中断遗留的人工改判回写：查询已落库
+// 但尚未写入文件的改判曲目，在单个后台 goroutine 中逐条回写，避免并发争抢
+// worker。与运行中扫描任务的补写共用同一 writeBackTags 通道。返回补写曲目数。
+func (s *Scanner) RecoverPendingReviews() (int, error) {
+	fileIDs, err := s.Store.ListPendingReviewWritebacks()
+	if err != nil || len(fileIDs) == 0 {
+		return 0, err
+	}
+	go func() {
+		for _, fileID := range fileIDs {
+			track, err := s.Store.FindTrackByFileID(fileID)
+			if err != nil {
+				continue
+			}
+			if _, loaded := s.reviewInFlight.LoadOrStore(fileID, struct{}{}); loaded {
+				continue
+			}
+			if err := s.WriteBackReviewed(fileID, track.OtherGenre); err != nil {
+				errorLogger := s.ErrorLogger
+				if errorLogger == nil {
+					errorLogger = log.Default()
+				}
+				errorLogger.Printf("review writeback recovery %s: %v", fileID, err)
+			}
+			s.reviewInFlight.Delete(fileID)
+		}
+	}()
+	return len(fileIDs), nil
+}
+
+// WriteBackReviewedAsync 在后台执行人工改判的标签回写：接口先落库立即返回，
+// 回写放入后台 goroutine，避免与运行中的推理任务争抢 worker 使保存请求长时间
+// 阻塞。同一曲目在途回写自动去重；失败仅记录日志，结果由 tagged_at /
+// tag_verify 状态点与后续扫描补写兜底。
+func (s *Scanner) WriteBackReviewedAsync(fileID string, otherGenre []string) {
+	if _, loaded := s.reviewInFlight.LoadOrStore(fileID, struct{}{}); loaded {
+		return
+	}
+	Go("review-writeback:"+fileID, func() {
+		defer s.reviewInFlight.Delete(fileID)
+		if err := s.WriteBackReviewed(fileID, otherGenre); err != nil {
+			errorLogger := s.ErrorLogger
+			if errorLogger == nil {
+				errorLogger = log.Default()
+			}
+			errorLogger.Printf("review tag writeback %s: %v", fileID, err)
+		}
+	})
 }
 
 func jsonMarshal(v any) (string, error) {

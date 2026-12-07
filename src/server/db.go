@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 
@@ -126,7 +128,9 @@ type Store struct {
 }
 
 func OpenDB(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// busy_timeout 经 DSN 下发给每个连接：连接池中的连接是各自独立的，
+	// PRAGMA 只在执行它的连接上生效，DSN 参数才能覆盖全部连接
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +161,8 @@ func (s *Store) Migrate() error {
 	if _, err := s.db.Exec(string(schema)); err != nil {
 		return err
 	}
-	// 迁移脚本按文件名顺序逐个执行：旧库补列；新库已由 schema.sql 创建，重复列错误可忽略
+	// 迁移脚本按文件名顺序逐个执行：旧库补列；新库已由 schema.sql 创建。
+	// 补列脚本先查列是否已存在，存在则跳过，避免依赖驱动错误文案判断
 	entries, err := sqlScripts.ReadDir("migrate")
 	if err != nil {
 		return err
@@ -167,17 +172,64 @@ func (s *Store) Migrate() error {
 		if err != nil {
 			return err
 		}
-		if _, err := s.db.Exec(string(stmt)); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		if table, column, ok := alterAddColumn(string(stmt)); ok {
+			exists, err := s.columnExists(table, column)
+			if err != nil {
+				return err
+			}
+			if exists {
+				continue
+			}
+		}
+		if _, err := s.db.Exec(string(stmt)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// alterAddColumn 从迁移语句中提取 ALTER TABLE <table> ADD COLUMN <column> 的表与列名。
+// 表名来自 embed 的迁移脚本而非用户输入，PRAGMA 拼接是安全的。
+func alterAddColumn(stmt string) (table, column string, ok bool) {
+	fields := strings.Fields(strings.ToLower(stmt))
+	for i, f := range fields {
+		if f == "add" && i+2 < len(fields) && fields[i+1] == "column" {
+			return fields[i-1], strings.TrimSuffix(fields[i+2], ","), true
+		}
+	}
+	return "", "", false
+}
+
+// columnExists 查询 SQLite 表中是否存在指定列。
+func (s *Store) columnExists(table, column string) (bool, error) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
 func (s *Store) GetSetting(key, fallback string) string {
 	var value string
 	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
 	if err != nil {
+		// 键不存在属正常，返回 fallback；其余 DB 错误留痕，避免配置静默重置难排查
+		if !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("get setting %s: %v", key, err)
+		}
 		return fallback
 	}
 	return value
@@ -327,6 +379,28 @@ func (s *Store) FindTrackByFileID(fileID string) (Track, error) {
 func (s *Store) SetTaggedAt(fileID string, at int64) error {
 	_, err := s.db.Exec(`UPDATE tracks SET tagged_at=? WHERE file_id=?`, at, fileID)
 	return err
+}
+
+// ListPendingReviewWritebacks 返回人工改判已落库但标签尚未写入音频文件的曲目
+// id（updated_at > tagged_at 或从未回写）。供启动时补写上次中断遗留的回写；
+// 只取 manual_review=1，自动识别结果仍受回写开关与置信度门槛控制，不在此列。
+func (s *Store) ListPendingReviewWritebacks() ([]string, error) {
+	rows, err := s.db.Query(`SELECT file_id FROM tracks
+		WHERE manual_review=1 AND COALESCE(tagged_at,0) < updated_at
+		ORDER BY updated_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 const trackSelect = `SELECT file_id,audio_hash,file_path,COALESCE(file_size,0),COALESCE(mtime,0),COALESCE(md5,''),
@@ -722,7 +796,7 @@ func (s *Store) DeleteTask(id int64) error {
 		return err
 	}
 	if status == "running" || status == "paused" || status == "queued" {
-		return errors.New("任务正在进行中或排队中，不能删除")
+		return ErrUser(http.StatusConflict, "任务正在进行中或排队中，不能删除")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

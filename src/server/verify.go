@@ -60,7 +60,7 @@ func (s *Scanner) queueVerify(fileID string) {
 	if _, loaded := s.verifyInFlight.LoadOrStore(fileID, struct{}{}); loaded {
 		return
 	}
-	go s.runVerify(fileID)
+	Go("verify-tag:"+fileID, func() { s.runVerify(fileID) })
 }
 
 func (s *Scanner) runVerify(fileID string) {

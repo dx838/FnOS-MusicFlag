@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -69,9 +70,14 @@ func QueryTaskLog(logPath string, taskID, start, end int64, limit, offset int) T
 		Lines:  []TaskLogLine{},
 	}
 	startAt, endAt := time.Unix(start, 0), time.Unix(end, 0)
-	for _, path := range []string{logPath + ".1", logPath} {
+	for i, path := range []string{logPath + ".1", logPath} {
 		f, err := os.Open(path)
 		if err != nil {
+			// .1 不存在属正常（尚未轮转）；当前文件启动时即创建，打不开要留痕，
+			// 避免日志缺失被当成「没有失败记录」
+			if i == 1 {
+				log.Printf("query task log: %v", err)
+			}
 			continue
 		}
 		lines := scanTaskLogFile(f, taskID, startAt, endAt)

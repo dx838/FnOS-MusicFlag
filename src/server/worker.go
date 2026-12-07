@@ -158,13 +158,13 @@ func (w *Worker) callLockedCtx(ctx context.Context, req map[string]any, timeout 
 	// 可安全终止推理进程以真正中断当前曲目，避免后台继续占用 CPU。
 	done := make(chan struct{})
 	defer close(done)
-	go func() {
+	Go("worker-ctx-watch", func() {
 		select {
 		case <-ctx.Done():
 			_ = conn.Close()
 		case <-done:
 		}
-	}()
+	})
 	line, err := bufio.NewReader(conn).ReadString('\n')
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

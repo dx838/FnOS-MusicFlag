@@ -14,6 +14,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +25,50 @@ import (
 
 	"fnos-music-classifier/src/server"
 )
+
+// trackPageRequest 是曲目页主列表按需分页的请求体；条件字段与结构化搜索保持一致。
+type trackPageRequest struct {
+	server.SearchRequest
+	Offset int `json:"offset"`
+	Limit  int `json:"limit"`
+}
+
+// collectPageTracks 按当前条件取出命中曲目及副本映射，并按入库时间稳定排序。
+// 排序键不随扫描 / 标签回写变化，翻页期间不会出现重复行或跳行。
+func collectPageTracks(store *server.Store, req server.SearchRequest) ([]server.Track, map[string][]server.FileRecord, error) {
+	tracks, err := store.ListTracks()
+	if err != nil {
+		return nil, nil, err
+	}
+	files, err := store.ListFiles()
+	if err != nil {
+		return nil, nil, err
+	}
+	pathsByID := make(map[string][]string, len(tracks))
+	filesByID := make(map[string][]server.FileRecord, len(tracks))
+	for _, f := range files {
+		pathsByID[f.FileID] = append(pathsByID[f.FileID], f.Path)
+		filesByID[f.FileID] = append(filesByID[f.FileID], f)
+	}
+	matched := make([]server.Track, 0, len(tracks))
+	for i := range tracks {
+		t := &tracks[i]
+		paths := pathsByID[t.FileID]
+		if len(paths) == 0 {
+			paths = []string{t.FilePath}
+		}
+		if req.Match(t, paths) {
+			matched = append(matched, *t)
+		}
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].CreatedAt != matched[j].CreatedAt {
+			return matched[i].CreatedAt > matched[j].CreatedAt
+		}
+		return matched[i].FileID > matched[j].FileID
+	})
+	return matched, filesByID, nil
+}
 
 func main() {
 	appDest := getenv("TRIM_APPDEST", ".")
@@ -100,6 +146,7 @@ func main() {
 		SyncTag:             store.GetSetting("sync_genre_tag", "false") == "true",
 		ConfidenceThreshold: server.ParseConfidenceThreshold(store.GetSetting("confidence_threshold", "0.5")),
 		Weights:             server.LoadDimWeights(store),
+		MaxDepth:            server.ParseScanMaxDepth(store.GetSetting("scan_max_depth", "6")),
 	}
 	scanner.SetVerifyWorker(verifyWorker)
 
@@ -108,8 +155,8 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go worker.StartReaper(ctx.Done())
-	go verifyWorker.StartReaper(ctx.Done())
+	server.Go("worker-reaper", func() { worker.StartReaper(ctx.Done()) })
+	server.Go("verify-reaper", func() { verifyWorker.StartReaper(ctx.Done()) })
 
 	// max_task_records 限制保留的已结束任务数量，防止任务日志无限增长
 	pruneTasks := func() {
@@ -130,12 +177,26 @@ func main() {
 	} else if n > 0 {
 		log.Printf("已将 %d 个上次未完成的运行中任务转为暂停状态", n)
 	}
+	// 上次退出时后台回写 goroutine 随进程消失，人工改判已落库但标签未写入
+	// 文件的曲目在此补写；失败仅记录日志，状态点与后续扫描补写继续兜底。
+	if n, err := scanner.RecoverPendingReviews(); err != nil {
+		log.Printf("recover pending review writebacks: %v", err)
+	} else if n > 0 {
+		log.Printf("启动补写 %d 首人工改判曲目的标签", n)
+	}
 
 	wasQuiet := false
+	quietWarned := false
 	isQuiet := func() bool {
 		quiet, err := server.IsQuietAt(time.Now(), store.GetSetting("quiet_hours", "[]"))
 		if err != nil {
-			log.Printf("quiet_hours error: %v", err)
+			// isQuiet 每 5 秒被空闲恢复线程调用一次，配置错误只警告一次避免刷屏
+			if !quietWarned {
+				log.Printf("quiet_hours 配置错误: %v", err)
+				quietWarned = true
+			}
+		} else {
+			quietWarned = false
 		}
 		if quiet && !wasQuiet && store.GetSetting("quiet_keep_worker", "false") == "false" {
 			_ = worker.Shutdown()
@@ -162,25 +223,38 @@ func main() {
 		taskCtl.cancel = cancel
 		taskCtl.paused = false
 		taskCtl.stopped = false
-		go func() {
+		server.Go("launchTask", func() {
 			defer cancel()
-			err := scanner.RunTask(taskCtx, taskID, isQuiet)
-			taskMu.Lock()
-			stopped := taskCtl.stopped
-			if stopped {
-				_ = store.SetTaskStatus(taskID, "stopped", "")
-			} else if err != nil {
-				log.Printf("task %d ended: %v", taskID, err)
-				_ = store.SetTaskStatus(taskID, "failed", "")
-			}
-			taskCtl.running = false
-			taskCtl.id = 0
-			taskCtl.cancel = nil
-			taskCtl.paused = false
-			taskCtl.stopped = false
-			taskMu.Unlock()
-			pruneTasks()
-		}()
+			var taskErr error
+			// 无论正常返回还是 panic，都在 defer 中落终态并清理 taskCtl，
+			// 避免任务以「运行中」假象卡死；defer 先于 Go 的 recover 执行
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("[panic] task %d: %v\n%s", taskID, r, debug.Stack())
+					taskErr = errors.New("任务执行异常终止")
+				}
+				taskMu.Lock()
+				stopped := taskCtl.stopped
+				if stopped {
+					if err := store.SetTaskStatus(taskID, "stopped", ""); err != nil {
+						log.Printf("task %d: 置 stopped 失败: %v", taskID, err)
+					}
+				} else if taskErr != nil {
+					log.Printf("task %d ended: %v", taskID, taskErr)
+					if err := store.SetTaskStatus(taskID, "failed", ""); err != nil {
+						log.Printf("task %d: 置 failed 失败: %v", taskID, err)
+					}
+				}
+				taskCtl.running = false
+				taskCtl.id = 0
+				taskCtl.cancel = nil
+				taskCtl.paused = false
+				taskCtl.stopped = false
+				taskMu.Unlock()
+				pruneTasks()
+			}()
+			taskErr = scanner.RunTask(taskCtx, taskID, isQuiet)
+		})
 	}
 	scanner.PauseRequested = func(taskID int64) bool {
 		taskMu.Lock()
@@ -189,7 +263,7 @@ func main() {
 	}
 
 	// 首次安装或模型缺失时自动从内置下载源获取；已安装则只核对摘要，不重复下载。
-	go func() {
+	server.Go("model-download", func() {
 		if modelManager.Status().Ready {
 			return
 		}
@@ -216,9 +290,9 @@ func main() {
 			scanner.ModelsDir = modelManager.ActiveDir()
 			log.Printf("模型自动下载并安装完成")
 		}
-	}()
+	})
 
-	go func() {
+	server.Go("idle-recovery", func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -254,14 +328,14 @@ func main() {
 				}
 			}
 		}
-	}()
+	})
 
 	// 定时任务：按设置页保存的 scheduled_scan 自动创建扫描任务。
 	// 配置变更时重新计算下次触发时间（不补跑历史时刻）；到点若已有任务在运行，
 	// 保持待执行状态，等当前任务结束后再创建。
 	// 同一天命中多条规则（如每月 0 与 1、每周 1 与 -6）也只创建一个任务：
 	// NextRun 每次只返回一个触发时间，创建后再计算下一次。
-	go func() {
+	server.Go("scheduled-scan", func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		var appliedRaw string
@@ -309,8 +383,7 @@ func main() {
 				if taskCtl.running || taskCtl.modelBusy || taskCtl.creating {
 					taskMu.Unlock()
 					if !busyLogged {
-						log.Printf("scheduled scan: 已有任务运行或模型处理中，等待结束后执行 %s 的定时任务",
-							nextRun.Format("2006-01-02 15:04"))
+						log.Printf("scheduled scan: 任务运行中，顺延 %s", nextRun.Format("01-02 15:04"))
 						busyLogged = true
 					}
 					continue
@@ -344,7 +417,7 @@ func main() {
 				}
 			}
 		}
-	}()
+	})
 
 	// apiLimiter 为写操作端点提供轻量服务端频控（令牌桶）：每动作每秒补充 1 个
 	// 令牌、突发容量 3，超限返回 429。单用户 NAS 应用按动作全局限流即可，
@@ -361,28 +434,28 @@ func main() {
 	// 被用来对任意路径写标签。
 	mux.HandleFunc("/api/echo", func(w http.ResponseWriter, r *http.Request) {
 		if getenv("MC_ENABLE_ECHO", "") != "1" {
-			http.Error(w, "echo disabled", http.StatusNotFound)
+			failJSON(w, http.StatusNotFound, "echo disabled")
 			return
 		}
 		if !apiLimiter.allow("echo") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		switch cmd, _ := req["cmd"].(string); cmd {
 		case "ping", "read_tags":
 			if cmd == "read_tags" {
 				if p, _ := req["audio_path"].(string); !audioPathAllowed(filepath.Clean(p), scanner.MusicDirs) {
-					http.Error(w, "audio_path not allowed", http.StatusForbidden)
+					failJSON(w, http.StatusForbidden, "audio_path not allowed")
 					return
 				}
 			}
 		default:
-			http.Error(w, "cmd not allowed", http.StatusForbidden)
+			failJSON(w, http.StatusForbidden, "cmd not allowed")
 			return
 		}
 		if req["req_id"] == nil {
@@ -405,18 +478,104 @@ func main() {
 		}
 		writeJSON(w, tracks, err)
 	})
+	// 曲目页主列表按需分页（GUI规范.md §6.3 v1.82）：只返回条件匹配后的当前页
+	// 记录及对应副本，条件口径与 /api/tracks/search 一致；总数由独立接口统计。
+	mux.HandleFunc("/api/tracks/page", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req trackPageRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if msg := req.Valid(); msg != "" {
+			failJSON(w, http.StatusBadRequest, msg)
+			return
+		}
+		offset, limit := req.Offset, req.Limit
+		if offset < 0 {
+			offset = 0
+		}
+		if limit < 1 {
+			limit = 50
+		}
+		if limit > 200 {
+			limit = 200
+		}
+		matched, filesByID, err := collectPageTracks(store, req.SearchRequest)
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		if offset > len(matched) {
+			offset = len(matched)
+		}
+		end := offset + limit
+		if end > len(matched) {
+			end = len(matched)
+		}
+		rows := matched[offset:end]
+		pageFiles := make([]server.FileRecord, 0, len(rows))
+		for _, t := range rows {
+			pageFiles = append(pageFiles, filesByID[t.FileID]...)
+		}
+		if len(rows) > 0 {
+			paths := make([]string, 0, len(rows))
+			for i := range rows {
+				paths = append(paths, rows[i].FilePath)
+			}
+			display := sem.Display(paths)
+			for i := range rows {
+				rows[i].DisplayFilePath = display[rows[i].FilePath]
+			}
+		}
+		if len(pageFiles) > 0 {
+			paths := make([]string, 0, len(pageFiles))
+			for i := range pageFiles {
+				paths = append(paths, pageFiles[i].Path)
+			}
+			display := sem.Display(paths)
+			for i := range pageFiles {
+				pageFiles[i].DisplayPath = display[pageFiles[i].Path]
+			}
+		}
+		writeJSON(w, map[string]any{"tracks": rows, "files": pageFiles, "has_more": end < len(matched)}, nil)
+	})
+	mux.HandleFunc("/api/tracks/count", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		var req server.SearchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if msg := req.Valid(); msg != "" {
+			failJSON(w, http.StatusBadRequest, msg)
+			return
+		}
+		matched, _, err := collectPageTracks(store, req)
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		writeJSON(w, map[string]any{"total": len(matched)}, nil)
+	})
 	// 按需校验当前页曲目的真实标签状态：仅对文件 mtime 与记录不一致的曲目读取
 	// 文件标签并与数据库比对，结果落库缓存；多副本、无分类、文件未变的返回 null。
 	mux.HandleFunc("/api/tracks/verify", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		var req struct {
 			IDs []string `json:"ids"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		results := scanner.VerifyTagState(req.IDs)
@@ -427,16 +586,16 @@ func main() {
 	// 只读接口，不参与写操作频控。
 	mux.HandleFunc("/api/tracks/search", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
 		var req server.SearchRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if msg := req.Valid(); msg != "" {
-			http.Error(w, msg, http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, msg)
 			return
 		}
 		tracks, err := store.ListTracks()
@@ -516,7 +675,7 @@ func main() {
 	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
 		id, err := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64)
 		if err != nil || id <= 0 {
-			http.Error(w, "task_id 参数无效", http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, "task_id 参数无效")
 			return
 		}
 		task, err := store.GetTask(id)
@@ -543,18 +702,18 @@ func main() {
 	})
 	mux.HandleFunc("/api/tasks/delete", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("tasks-delete") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
 			ID int64 `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := store.DeleteTask(req.ID); err != nil {
@@ -566,18 +725,18 @@ func main() {
 	// 任务人工控制：暂停 / 启动 / 结束
 	mux.HandleFunc("/api/tasks/pause", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("tasks-pause") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
 			ID int64 `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		taskMu.Lock()
@@ -587,31 +746,31 @@ func main() {
 		}
 		taskMu.Unlock()
 		if !match {
-			http.Error(w, "任务未在运行中", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "任务未在运行中")
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true}, nil)
 	})
 	mux.HandleFunc("/api/tasks/resume", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("tasks-resume") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
 			ID int64 `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		taskMu.Lock()
 		defer taskMu.Unlock()
 		if taskCtl.running || taskCtl.modelBusy {
-			http.Error(w, "已有任务运行或模型处理中，请等待完成", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "已有任务运行或模型处理中，请等待完成")
 			return
 		}
 		status, err := store.TaskStatus(req.ID)
@@ -620,11 +779,11 @@ func main() {
 			return
 		}
 		if status != "paused" {
-			http.Error(w, "任务未处于暂停状态", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "任务未处于暂停状态")
 			return
 		}
 		if err := modelReady(); err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
+			failJSON(w, http.StatusConflict, err.Error())
 			return
 		}
 		launchTask(req.ID)
@@ -632,18 +791,18 @@ func main() {
 	})
 	mux.HandleFunc("/api/tasks/stop", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("tasks-stop") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
 			ID int64 `json:"id"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		taskMu.Lock()
@@ -677,7 +836,7 @@ func main() {
 		}
 		if status != "paused" && status != "queued" {
 			taskMu.Unlock()
-			http.Error(w, "任务未在运行中或已暂停", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "任务未在运行中或已暂停")
 			return
 		}
 		if err := store.SetTaskStatus(req.ID, "stopped", ""); err != nil {
@@ -725,11 +884,11 @@ func main() {
 	}
 	mux.HandleFunc("/api/delete", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("delete") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
@@ -737,12 +896,12 @@ func main() {
 			MD5    string `json:"md5"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		fileID, err := resolveTrackID(req.FileID, req.MD5)
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "track not found", http.StatusNotFound)
+			failJSON(w, http.StatusNotFound, "track not found")
 			return
 		}
 		if err != nil {
@@ -762,13 +921,13 @@ func main() {
 				return
 			}
 			if pending {
-				http.Error(w, "该曲目正在被扫描任务处理，请等待任务完成或结束后再删除", http.StatusConflict)
+				failJSON(w, http.StatusConflict, "该曲目正在被扫描任务处理，请等待任务完成或结束后再删除")
 				return
 			}
 		}
 		paths, err := store.DeleteTrack(fileID)
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "track not found", http.StatusNotFound)
+			failJSON(w, http.StatusNotFound, "track not found")
 			return
 		}
 		if err != nil {
@@ -780,7 +939,7 @@ func main() {
 			// 路径白名单复检：只允许删除音乐目录内的文件，
 			// 防止数据库路径被污染后删到任意路径。
 			if !audioPathAllowed(filepath.Clean(path), scanner.MusicDirs) {
-				writeJSON(w, nil, fmt.Errorf("路径不在音乐目录内，拒绝删除: %s", path))
+				writeJSON(w, nil, server.ErrUser(http.StatusForbidden, "路径不在音乐目录内，拒绝删除: %s", path))
 				return
 			}
 			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -810,12 +969,12 @@ func main() {
 	// 不接受 path 参数、不暴露原始路径，防止被用作任意文件读取。
 	mux.HandleFunc("/api/track/audio", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			http.Error(w, "仅支持 GET 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
 			return
 		}
 		fileID, err := resolveTrackID(r.URL.Query().Get("file_id"), r.URL.Query().Get("md5"))
 		if errors.Is(err, sql.ErrNoRows) {
-			http.Error(w, "track not found", http.StatusNotFound)
+			failJSON(w, http.StatusNotFound, "track not found")
 			return
 		}
 		if err != nil {
@@ -849,24 +1008,24 @@ func main() {
 			fh.Close()
 			return
 		}
-		http.Error(w, "audio file not available", http.StatusNotFound)
+		failJSON(w, http.StatusNotFound, "audio file not available")
 	})
 	mux.HandleFunc("/api/models/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			http.Error(w, "仅支持 GET 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
 			return
 		}
 		writeJSON(w, modelManager.Status(), nil)
 	})
 	mux.HandleFunc("/api/models/upload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		taskMu.Lock()
 		if taskCtl.running || taskCtl.modelBusy {
 			taskMu.Unlock()
-			http.Error(w, "已有任务运行或模型处理中，请等待完成", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "已有任务运行或模型处理中，请等待完成")
 			return
 		}
 		taskCtl.modelBusy = true
@@ -880,7 +1039,8 @@ func main() {
 		r.Body = http.MaxBytesReader(w, r.Body, server.MaxModelUploadSize)
 		updated, err := modelManager.InstallParts(r, "upload")
 		if err != nil {
-			writeJSON(w, nil, err)
+			// 安装失败原因（分包缺失/摘要不符等）对操作者有明确意义，按用户可见错误返回
+			writeJSON(w, nil, server.ErrUser(http.StatusBadRequest, "模型安装失败：%v", err))
 			return
 		}
 		if updated {
@@ -892,13 +1052,13 @@ func main() {
 	})
 	mux.HandleFunc("/api/models/download", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		taskMu.Lock()
 		if taskCtl.running || taskCtl.modelBusy {
 			taskMu.Unlock()
-			http.Error(w, "已有任务运行或模型处理中，请等待完成", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "已有任务运行或模型处理中，请等待完成")
 			return
 		}
 		taskCtl.modelBusy = true
@@ -913,7 +1073,7 @@ func main() {
 		defer cancel()
 		updated, err := modelManager.Download(downloadCtx, downloadClient)
 		if err != nil {
-			writeJSON(w, nil, err)
+			writeJSON(w, nil, server.ErrUser(http.StatusBadGateway, "模型下载失败：%v", err))
 			return
 		}
 		if updated {
@@ -931,23 +1091,24 @@ func main() {
 		"dim_weight_language": true, "dim_weight_rhythm": true,
 		"worker_idle_timeout": true, "max_task_records": true, "tracks_page_size": true,
 		"track_lock_timeout": true, "track_lock_scope": true, "scheduled_scan": true,
+		"scan_max_depth": true,
 	}
 	// 重算单飞：置信度全库重算耗时较长，重复/并发提交时直接拒绝，避免重复重算。
 	var recomputeBusy atomic.Bool
 	mux.HandleFunc("/api/settings", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			if !apiLimiter.allow("settings") {
-				http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+				failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 				return
 			}
 			var values map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&values); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+				failJSON(w, http.StatusBadRequest, err.Error())
 				return
 			}
 			for k := range values {
 				if !settingKeys[k] {
-					http.Error(w, "未知的设置项: "+k, http.StatusBadRequest)
+					failJSON(w, http.StatusBadRequest, "未知的设置项: "+k)
 					return
 				}
 			}
@@ -974,7 +1135,7 @@ func main() {
 			scanner.Weights = weights
 			if weightsChanged || thresholdChanged {
 				if !recomputeBusy.CompareAndSwap(false, true) {
-					http.Error(w, "置信度重算进行中，请稍后再试", http.StatusConflict)
+					failJSON(w, http.StatusConflict, "置信度重算进行中，请稍后再试")
 					return
 				}
 				err := store.RecomputeConfidenceAndUncertain(weights, scanner.ConfidenceThreshold)
@@ -986,6 +1147,7 @@ func main() {
 			}
 			scanner.MusicDirs = musicDirs(store, appDest, dataDir)
 			scanner.SyncTag = store.GetSetting("sync_genre_tag", "false") == "true"
+			scanner.MaxDepth = server.ParseScanMaxDepth(store.GetSetting("scan_max_depth", "6"))
 		}
 		settings, err := store.ListSettings()
 		if err == nil {
@@ -1005,20 +1167,20 @@ func main() {
 	})
 	mux.HandleFunc("/api/scan", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("scan") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var opts server.ScanOptions
 		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil && err != io.EOF {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if err := modelReady(); err != nil {
-			http.Error(w, err.Error(), http.StatusConflict)
+			failJSON(w, http.StatusConflict, err.Error())
 			return
 		}
 		// 目录遍历（EnqueueScan 内 CollectFiles）可能耗时较长，放到锁外执行，
@@ -1027,7 +1189,7 @@ func main() {
 		taskMu.Lock()
 		if taskCtl.running || taskCtl.modelBusy || taskCtl.creating {
 			taskMu.Unlock()
-			http.Error(w, "已有任务运行、模型处理中或正在创建扫描任务，请等待完成", http.StatusConflict)
+			failJSON(w, http.StatusConflict, "已有任务运行、模型处理中或正在创建扫描任务，请等待完成")
 			return
 		}
 		taskCtl.creating = true
@@ -1049,7 +1211,7 @@ func main() {
 	})
 	mux.HandleFunc("/api/track/genre", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		var req struct {
@@ -1057,10 +1219,14 @@ func main() {
 			MD5    string `json:"md5"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		fileID, err := resolveTrackID(req.FileID, req.MD5)
+		if errors.Is(err, sql.ErrNoRows) {
+			failJSON(w, http.StatusNotFound, "track not found")
+			return
+		}
 		if err != nil {
 			writeJSON(w, nil, err)
 			return
@@ -1070,11 +1236,11 @@ func main() {
 	})
 	mux.HandleFunc("/api/review", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
-			http.Error(w, "仅支持 POST 请求", http.StatusMethodNotAllowed)
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
 			return
 		}
 		if !apiLimiter.allow("review") {
-			http.Error(w, "操作过于频繁，请稍后再试", http.StatusTooManyRequests)
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
 			return
 		}
 		var req struct {
@@ -1084,10 +1250,14 @@ func main() {
 			OtherGenre []string          `json:"other_genre"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			failJSON(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		fileID, err := resolveTrackID(req.FileID, req.MD5)
+		if errors.Is(err, sql.ErrNoRows) {
+			failJSON(w, http.StatusNotFound, "track not found")
+			return
+		}
 		if err != nil {
 			writeJSON(w, nil, err)
 			return
@@ -1096,13 +1266,11 @@ func main() {
 			writeJSON(w, nil, err)
 			return
 		}
-		// 改判入库后再回写标签；写文件失败不影响改判结果，仅向前端提示
-		var tagErr string
-		if err := scanner.WriteBackReviewed(fileID, req.OtherGenre); err != nil {
-			tagErr = err.Error()
-			log.Printf("review tag writeback %s: %v", fileID, err)
-		}
-		writeJSON(w, map[string]any{"ok": true, "tag_error": tagErr}, nil)
+		// 改判已落库即返回；标签回写转后台执行，避免与运行中的推理任务
+		// 争抢 worker 导致保存请求长时间阻塞。回写失败仅记录日志，由
+		// tagged_at / tag_verify 状态点与后续扫描补写兜底。
+		scanner.WriteBackReviewedAsync(fileID, req.OtherGenre)
+		writeJSON(w, map[string]any{"ok": true, "tag_pending": true}, nil)
 	})
 	staticDir := getenv("MC_WWW", filepath.Join(appDest, "www"))
 	mux.Handle("/", noStaleStatic(http.FileServer(http.Dir(staticDir))))
@@ -1126,32 +1294,51 @@ func main() {
 			stripped.ServeHTTP(w, r)
 		})
 	}
-	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
-	go func() {
+	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}
+	// 监听失败经 serveErr 传回主 goroutine 统一处理，不在 goroutine 内 log.Fatal
+	// （os.Exit 会跳过所有 defer）；长连接（SSE/静态资源）靠 IdleTimeout 回收
+	serveErr := make(chan error, 1)
+	server.Go("http-serve", func() {
 		if path, ok := strings.CutPrefix(addr, "unix:"); ok {
 			_ = os.Remove(path)
 			ln, err := net.Listen("unix", path)
 			if err != nil {
-				log.Fatal(err)
+				serveErr <- fmt.Errorf("监听 unix socket %s 失败: %w", path, err)
+				return
 			}
 			log.Printf("server listening on unix %s", path)
 			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				log.Fatal(err)
+				serveErr <- fmt.Errorf("HTTP 服务异常退出: %w", err)
+				return
 			}
 			return
 		}
 		log.Printf("server listening on %s", addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Fatal(err)
+			serveErr <- fmt.Errorf("监听 %s 失败（端口可能被占用）: %w", addr, err)
+			return
 		}
-	}()
+	})
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	exitCode := 0
+	select {
+	case <-stop:
+	case err := <-serveErr:
+		log.Printf("%v", err)
+		exitCode = 1
+	}
 	cancel()
 	_ = worker.Shutdown()
 	_ = srv.Close()
+	if exitCode != 0 {
+		// os.Exit 不执行 defer，手工补齐关键清理
+		_ = store.Close()
+		_ = infoLog.Close()
+		_ = errorLog.Close()
+		os.Exit(1)
+	}
 }
 
 func musicDirs(store *server.Store, appRoots ...string) []string {
@@ -1275,13 +1462,32 @@ func newRateLimiter() *rateLimiter {
 	return &rateLimiter{buckets: map[string]*rateBucket{}}
 }
 
+// writeJSON 统一 JSON 响应：成功回 value；失败时用户可见错误（server.APIError）
+// 按其状态码原样返回 {"error": msg}，其余一律视为内部错误——只记日志，前端
+// 收到通用提示，避免把 SQL、绝对路径等内部信息透出。
 func writeJSON(w http.ResponseWriter, value any, err error) {
+	w.Header().Set("Content-Type", "application/json")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		var ae *server.APIError
+		if errors.As(err, &ae) {
+			w.WriteHeader(ae.Status)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": ae.Message})
+			return
+		}
+		log.Printf("api 500: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": "内部错误，请稍后重试或查看服务日志"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+// failJSON 输出用户可见的错误 JSON，替代 http.Error 的纯文本错误体，
+// 保持全部接口错误响应格式统一。
+func failJSON(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
 // noStaleStatic 给 www 静态文件统一加 Cache-Control: no-cache（GUI规范 v1.81）：
