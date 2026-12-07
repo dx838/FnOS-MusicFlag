@@ -10,7 +10,16 @@
   nav button { flex:none; padding:0 10px; }
   .top-actions { margin-left:auto; }
   .savebar { position:static; }
-  .row { flex-direction:column; align-items:stretch; }
+  /* 曲目页面板头窄屏重排（v1.92）：锁定图标移到「共 xxx 条」左侧靠右，警示 callout 随后换行，禁止锁定图标单独成行 */
+  .panel-head #lockBtn { order:1; margin-left:auto; }
+  .panel-head #tracksMeta { order:2; margin-left:6px; }
+  .panel-head .callout-mini { order:3; }
+  /* 保存条窄屏（v1.92）：说明文字占剩余宽度自动换行，锁定与「保存设置」按钮保持同一行 */
+  .savebar > .muted:first-child { flex:1 1 0; min-width:0; }
+  /* !important 覆盖行内 align-items:center（回写 Genre 行），窄屏统一纵向顶格 */
+  .row { flex-direction:column; align-items:stretch !important; }
   .row > div { flex:none; min-width:0; }
+  /* 回写 Genre 门槛行窄屏改为标签在上、输入在下，与周边表单行格式一致（v1.93） */
+  #thresholdWrap { flex-direction:column; align-items:stretch !important; }
 }
 @media (max-width:559px) { .cards { grid-template-columns:1fr; } .dist-grid { grid-template-columns:1fr; } }

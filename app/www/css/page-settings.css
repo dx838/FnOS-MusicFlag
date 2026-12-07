@@ -11,9 +11,9 @@
 /* 设置页数值输入居中（§5.2，v1.49）：短数字值居中显示，长文本（路径/关键字）仍左对齐，date/time 不变 */
 #pageSize, #lockTimeout, #idleTimeout, #taskLimit,
 #confidenceThreshold, #weightType, #weightInstrument, #weightMood, #weightLanguage, #weightRhythm,
-#schedWeekdays, #schedDays { text-align:center; }
+#schedWeekdays, #schedDays, #scanDepth { text-align:center; }
 /* input-suffix 右侧单位占位 34px：左内距对称补足并加宽输入框，数值落在可见框中心不偏左 */
-#pageSize, #lockTimeout, #idleTimeout, #taskLimit { padding-left:34px; width:110px; }
+#pageSize, #lockTimeout, #idleTimeout, #taskLimit, #scanDepth { padding-left:34px; width:110px; }
 
 #modelParts::file-selector-button, #modelManifest::file-selector-button {
   height:26px; margin-right:8px; vertical-align:middle;

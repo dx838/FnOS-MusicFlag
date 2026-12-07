@@ -92,6 +92,7 @@ button.chip-name.cat-edit:hover { text-decoration:underline; }
 #catSuggest { right:auto; width:max-content; max-width:min(420px, calc(100vw - 40px)); }
 .pager { display:flex; align-items:center; justify-content:flex-end; gap:6px; padding-top:12px; font-size:12.5px; color:var(--text-2); }
 .pager button { height:32px; width:32px; padding:0; }
+.pager button[data-pg="infinity"] { font-size:17px; line-height:1; }
 .pager .muted { margin-right:6px; }
 
 /* 名称区单击选中 / 双击跳转（§6.3 v1.77）：名称区提示可点击，选中行底色覆盖 hover 态 */

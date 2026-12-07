@@ -132,8 +132,8 @@
       <div class="panel-head">
         <span class="p-ic ic-indigo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/></svg></span>
         <h2>曲目列表</h2>
-        <span class="panel-meta" id="tracksMeta"></span>
         <p class="callout warn callout-mini"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/></svg>删除会从磁盘删除所有副本音频及同名歌词、封面图，不可撤销。</p>
+        <span class="panel-meta" id="tracksMeta"></span>
         <button id="lockBtn" class="icon-btn" aria-label="锁定曲目操作"></button>
       </div>
       <div class="toolbar">
@@ -220,6 +220,12 @@
         <div style="flex:3"><label for="musicDirInput">手动添加路径</label><input id="musicDirInput" placeholder="输入路径后回车或点「添加」"></div>
         <div style="flex:none"><label>&nbsp;</label><span style="display:flex;gap:8px"><button id="addDirBtn" class="secondary"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>添加</button><button id="pickDirBtn" class="secondary"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6.5a2 2 0 0 1 2-2h4.2l2 2h6.8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>选择目录</button></span></div>
       </div>
+      <div class="row" style="margin-top:10px">
+        <div><label for="scanDepth">扫描最大层数</label>
+          <div class="input-suffix"><input id="scanDepth" inputmode="numeric" type="text" style="width:110px"><span>层</span></div>
+          <p class="helper">扫描音乐目录时从根目录往下最多进入 N 层子目录（默认 6 层，范围 1–20），超出层数的目录不再遍历，防止目录嵌套过深拖慢扫描。</p>
+        </div>
+      </div>
       <p class="callout info"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>「选择目录」会调用 fnOS 文件管理器选取文件夹，并自动完成应用授权。</p>
     </section>
     <section class="panel">
@@ -231,7 +237,7 @@
       <div class="row">
         <div><label for="pageSize">曲目列表每页显示</label>
           <div class="input-suffix"><input id="pageSize" inputmode="numeric" style="width:110px"><span>条</span></div>
-          <p class="helper">曲目列表按该条数分页显示，超出部分翻页查看（默认 50 条，最小 5 条）。</p>
+          <p class="helper">曲目列表每页条数由窗口高度自动计算，此处设置作为上限（默认 50 条，最小 5 条）。</p>
         </div>
         <div><label for="lockTimeout">解锁自动锁定</label>
           <div class="input-suffix"><input id="lockTimeout" inputmode="numeric" style="width:110px"><span>秒</span></div>
@@ -347,8 +353,19 @@
   </section>
 </main>
 <div id="toasts" aria-live="polite"></div>
+<button type="button" id="notifFab" class="notif-fab" aria-label="通知历史" title="通知历史">
+  <span id="notifBadge" class="notif-badge" hidden></span>
+</button>
+<div id="notifPanel" class="notif-panel" hidden role="dialog" aria-label="通知历史">
+  <div class="notif-head">
+    <span class="notif-head-title">通知历史</span>
+    <button type="button" id="notifClear">清空</button>
+    <button type="button" id="notifClose" aria-label="关闭通知历史">关闭</button>
+  </div>
+  <div id="notifList" class="notif-list"></div>
+</div>
 <script type="module">
-import { ICONS, icon, emptyArt, emptyState, trimPromise, codeLabels, dimLabel, weekdays, DIMS, managedGenres, isManagedOtherGenre, nf, getJSON, postJSON, esc, copyText, parseJSONObject, fmtDuration, toast, openModal, openTaskLogModal, setBtnLoading, clearBtnLoading } from './js/core.js';
+import { ICONS, icon, emptyArt, emptyState, trimPromise, codeLabels, dimLabel, weekdays, DIMS, managedGenres, isManagedOtherGenre, nf, getJSON, postJSON, errText, esc, copyText, parseJSONObject, fmtDuration, toast, toastLog, onToast, clearToastLog, openModal, openTaskLogModal, setBtnLoading, clearBtnLoading } from './js/core.js';
 /* 试听彩符色板（§6.3 v1.58）：应用图标三色（橙 / 洋红 / 靛蓝，同 --mf-grad-brand），按曲目哈希逐行取色 */
 const NOTE_COLORS = ['var(--mf-orange)', 'var(--mf-pink)', 'var(--mf-indigo)'];
 
@@ -477,7 +494,7 @@ function renderDist(el, counts, total, maxRows = 0, emptyHint = '先设置音乐
 }
 function renderHome(trackList, taskList) {
   const reviewed = trackList.filter(t => t.manual_review).length;
-  const pending = trackList.filter(t => t.uncertain || !t.manual_review).length;
+  const pending = trackList.filter(t => t.uncertain && !t.manual_review).length;
   const duration = trackList.reduce((s,t) => s + Number(t.duration || 0), 0);
   const failed = taskList.reduce((s,t) => s + Number(t.failed_count || 0), 0);
   document.getElementById('stTracks').textContent = nf.format(trackList.length);
@@ -566,10 +583,18 @@ function tagStateHtml(t) {
   return `<span class="tag-state ts-pending" title="数据库有新的识别结果，尚未写入音频文件">${icon('refresh', 11)}</span>`;
 }
 let allTracks = [], pageSize = 50, curPage = 1, trackSearch = '';
-// 结构化搜索状态（GUI规范.md §6.3 v1.61）：三框条件 + 服务端搜索结果模式
+// 曲目页服务端分页（GUI规范 v1.83 / v1.87 两段式搜索）：pageSize 为设置上限，
+// mainPageSize 为窗口自动计算后的实际每页条数（窗口尺寸不变时只算一次：设置加载、保存与 resize 时重算）；
+// pageTotal=null 表示总数尚未统计完成；committedBody 为最近一次点「搜索」提交的条件，服务端分页 / 计数 / 预取只用它。
+let mainPageSize = 50, pageRows = [], pageHasMore = false, pageTotal = null;
+let pageLoading = false, mainPageSeq = 0;
+let countKey = '', countFlight = null;
+let committedBody = {keyword: '', tags: [], categories: []};
+const pageCache = new Map();
+const clearPageCache = () => pageCache.clear();
+// 结构化搜索状态（GUI规范.md §6.3 v1.83）：三框条件统一走服务端分页
 let tagConds = [];   // [{name, negate}]，name 为系统标签展示值或其它标签文本
 let catConds = [];   // [{field, op, value}]，op ∈ '<' '=' '>'；value 为 null 表示待输入的草稿
-let searchResults = null; // 非 null 时处于搜索结果模式（服务端返回的匹配子集）
 let searchLoading = false;
 const expandedPaths = new Set(); // 已展开全部副本的曲目 key
 let selectedTrackKey = null;     // 单击选中的曲目 key（§6.3 v1.77），表格重建按键恢复
@@ -592,72 +617,44 @@ function mergeTracks(trackList, filesList) {
 }
 function renderTracks(trackList, filesList) {
   allTracks = mergeTracks(trackList, filesList);
-  renderTracksPage();
 }
-// 展示基底：搜索结果模式下用服务端返回的匹配子集，轮询刷新不覆盖显示
-const displayBase = () => searchResults || allTracks;
-// 标签条件真值：系统标签为对应维度当前标签等值，其它标签为 other_genre 包含（忽略大小写）
-function tagCondHit(t, name) {
-  for (const d of DIMS) {
-    const code = t[d.field];
-    if (code && (code === name || dimLabel(d.field, code) === name)) return true;
-  }
-  const low = name.toLowerCase();
-  return (t.other_genre || []).some(g => String(g).trim().toLowerCase() === low);
+function searchBody() {
+  return {
+    keyword: trackSearch.trim(),
+    tags: tagConds.map(c => ({name: c.name, negate: !!c.negate})),
+    categories: catConds.map(c => ({field: c.field, op: c.op, value: c.value}))
+  };
 }
-// 分类字段对应的置信度（0–1）；语言维度负值按 1+v 换算，缺失返回 null
-function dimConfValue(t, field) {
-  if (field === 'confidence') return Number(t.confidence || 0);
-  const v = t[field === 'type' ? 'dc_type' : `dc_${field}`];
-  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
-  return v < 0 ? 1 + v : v;
+function calcMainPageSize() {
+  const wrap = document.querySelector('#page-tracks .table-wrap');
+  const shownHead = wrap && wrap.querySelector('thead');
+  const headH = shownHead ? (shownHead.getBoundingClientRect().height || 36) : 36;
+  const shownRow = wrap && wrap.querySelector('tbody tr[data-track-key]');
+  const rowH = shownRow ? (shownRow.getBoundingClientRect().height || 54) : 54;
+  // .table-wrap 的 CSS 上限为 min(62vh, 640px)，页面隐藏时 clientHeight 不可信，按窗口计算。
+  const visible = Math.floor((Math.min(Math.round(window.innerHeight * 0.62), 640) - headH) / rowH);
+  return Math.max(5, Math.min(pageSize, visible));
 }
-// 语言维度原值（负值不换算）；用于负数值条件的「无歌词」检索，与后端口径一致
-function dimConfRaw(t, field) {
-  if (field === 'confidence') return Number(t.confidence || 0);
-  const v = t[field === 'type' ? 'dc_type' : `dc_${field}`];
-  return typeof v === 'number' && Number.isFinite(v) ? v : null;
-}
-// 客户端即时过滤：关键字（空格分词 AND）+ 标签条件 AND + 分类条件 AND
-function clientMatch(t) {
-  const kw = trackSearch.trim();
-  if (kw) {
-    const parts = kw.split(/\s+/).filter(Boolean).map(s => s.toLowerCase());
-    if (parts.length && !t.paths.some(p => {
-      const b = baseName(p).toLowerCase();
-      return parts.every(s => b.includes(s));
-    })) return false;
-  }
-  for (const c of tagConds) {
-    if (tagCondHit(t, c.name) === c.negate) return false;
-  }
-  for (const c of catConds) {
-    // 正值/零按换算后的展示值比较；负值按语言维度原值比较（检索无歌词记录）
-    const v = c.value < 0 ? dimConfRaw(t, c.field) : dimConfValue(t, c.field);
-    if (v == null) return false;
-    const target = Number(c.value) / 100;
-    if (c.op === '<' ? !(v < target) : c.op === '>' ? !(v > target) : !(Math.abs(v - target) <= 5e-4)) return false;
-  }
-  return true;
-}
-const hasSearchConds = () => !!(trackSearch.trim() || tagConds.length || catConds.length);
 function renderTracksPage() {
   hidePreview(); // 表格重建后原按钮已不存在，预览卡随之隐藏
   hideConfTip(); // 表格重建后置信度锚点失效，提示同步隐藏
   const wrap = document.querySelector('#page-tracks .table-wrap');
   const st = wrap ? {top: wrap.scrollTop, left: wrap.scrollLeft} : null;
-  const base = displayBase();
-  const list = hasSearchConds() ? base.filter(clientMatch) : base;
-  const pages = Math.max(1, Math.ceil(list.length / pageSize));
-  if (curPage > pages) curPage = pages;
-  document.getElementById('tracksMeta').textContent =
-    searchResults ? (list.length ? `搜索结果 共 ${nf.format(list.length)} 首（全部 ${nf.format(allTracks.length)} 首）` : '')
-      : (list.length ? `共 ${nf.format(list.length)} 首${hasSearchConds() ? `（全部 ${nf.format(allTracks.length)} 首）` : ''}` : '');
-  document.getElementById('tracks').innerHTML = list.slice((curPage - 1) * pageSize, curPage * pageSize).map(t => {
-    // 五维标签：维度色 chip（§3.5）；悬停立即显示该维度置信度百分数（v1.75，语言负值按 1+v 换算）
+  const list = pageRows;
+  const meta = document.getElementById('tracksMeta');
+  if (!list.length) {
+    meta.textContent = '';
+  } else if (pageTotal != null) {
+    const pages = Math.max(1, Math.ceil(pageTotal / mainPageSize));
+    meta.textContent = `共 ${nf.format(pageTotal)} 条 · 第 ${curPage} / ${pages} 页`;
+  } else {
+    meta.textContent = `共 ∞ 条 · 第 ${curPage} / ∞ 页`;
+  }
+  document.getElementById('tracks').innerHTML = list.map(t => {
+    // 五维标签：维度色 chip（§3.5）；悬停立即显示该维度置信度百分数（v1.75，语言负值按 1+v 换算；v1.85 提示内保留两位小数）
     const dimPct = field => {
       const v = t[field === 'music_type' ? 'dc_type' : `dc_${field}`];
-      return typeof v === 'number' && Number.isFinite(v) ? Math.round((field === 'language' && v < 0 ? 1 + v : v) * 100) : null;
+      return typeof v === 'number' && Number.isFinite(v) ? ((field === 'language' && v < 0 ? 1 + v : v) * 100).toFixed(2) : null;
     };
     const dimTip = pct => pct == null ? null : `${pct}%`;
     const dimTag = [['instrument', t.instrument], ['mood', t.mood], ['language', t.language], ['rhythm', t.rhythm]]
@@ -678,9 +675,9 @@ function renderTracksPage() {
         return '';
       }
       const displayed = d.field === 'language' && value < 0 ? 1 + value : value;
-      return `${d.label} ${Math.round(displayed * 100)}%`;
+      return `${d.label} ${(displayed * 100).toFixed(2)}%`;
     }).filter(Boolean);
-    const confDetail = [`综合置信度 ${confPct}%`, ...confDetails].join('\n');
+    const confDetail = [`综合置信度 ${(conf * 100).toFixed(2)}%`, ...confDetails].join('\n');
     const confAttr = esc(confDetail).replace(/\n/g, '&#10;');
     const confHtml = `<span class="conf ${confCls}" data-conf-tip="${confAttr}" aria-label="${confAttr}"><i></i><i></i><i></i><b>${confPct}</b></span>`;
     const pathKey = `${t.md5 ? 'md5:' : 'file_id:'}${t.md5 || t.file_id}`;
@@ -712,30 +709,182 @@ function renderTracksPage() {
   }).join('') ||
     (allTracks.length ? `<tr><td colspan="6">${emptyState('无匹配曲目', '换个关键词试试')}</td></tr>`
       : `<tr><td colspan="6">${emptyState('暂无曲目', '先设置音乐目录并扫描')}</td></tr>`);
-  renderPager(list.length);
+  renderMainPager();
   if (wrap && st) { wrap.scrollTop = st.top; wrap.scrollLeft = st.left; }
 }
-function renderPager(total) {
+function renderMainPager() {
   const el = document.getElementById('tracksPager');
-  if (!total) { el.innerHTML = ''; return; }
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  el.innerHTML = `<span class="muted">共 ${nf.format(total)} 条 · 第 ${curPage} / ${pages} 页</span>
-    <button class="icon-btn" data-pg="prev" ${curPage <= 1 ? 'disabled' : ''} aria-label="上一页">${icon('chevL', 14)}</button>
-    <button class="icon-btn" data-pg="next" ${curPage >= pages ? 'disabled' : ''} aria-label="下一页">${icon('chevR', 14)}</button>`;
+  if (!pageRows.length && (pageTotal == null || pageTotal === 0) && !pageHasMore) { el.innerHTML = ''; return; }
+  const pages = pageTotal != null ? Math.max(1, Math.ceil(pageTotal / mainPageSize)) : 0;
+  const canPrev = curPage > 1;
+  const canNext = pages ? curPage < pages : pageHasMore;
+  const info = pages
+    ? `共 ${nf.format(pageTotal)} 条 · 第 ${curPage} / ${pages} 页`
+    : `共 ∞ 条 · 第 ${curPage} / ∞ 页`;
+  const infBtn = pages ? '' : `<button class="icon-btn" data-pg="infinity" aria-label="等待总数统计完成" title="等待总数统计完成">∞</button>`;
+  el.innerHTML = `<span class="muted">${info}</span>
+    <button class="icon-btn" data-pg="prev" ${canPrev ? '' : 'disabled'} aria-label="上一页">${icon('chevL', 14)}</button>
+    <button class="icon-btn" data-pg="next" ${canNext ? '' : 'disabled'} aria-label="下一页">${icon('chevR', 14)}</button>${infBtn}`;
 }
-document.getElementById('tracksPager').addEventListener('click', e => {
-  const b = e.target.closest('button[data-pg]');
-  if (!b || b.disabled || searchLoading) return;
-  curPage += b.dataset.pg === 'next' ? 1 : -1;
+/* ---- 本地过滤（GUI规范 v1.87 两段式搜索）：条件变化只过滤轮询已加载的全量曲目并本地分页展示，
+   不请求服务端；求值口径与后端 SearchRequest.Match /「搜索语义口径」一致 ---- */
+let localMode = false, localRows = [];
+const LOCAL_TAG_REF = (() => {
+  const m = {};
+  DIMS.forEach(d => d.codes.forEach(c => {
+    if (!m[c]) m[c] = {field: d.field, code: c}; // 歧义码首遇维度优先（energetic 归情绪，与后端一致）
+    m[dimLabel(d.field, c)] = {field: d.field, code: c};
+  }));
+  return m;
+})();
+function localTagPresent(t, name) {
+  name = String(name || '').trim();
+  const ref = LOCAL_TAG_REF[name];
+  if (ref) return t[ref.field] === ref.code;
+  const low = name.toLowerCase();
+  return (t.other_genre || []).some(v => String(v).trim().toLowerCase() === low);
+}
+function localCatOk(t, c) {
+  // 数值 < 0 按语言维度原值（负数）直接比较；其余按换算后展示值比较（语言负值 1+v），与后端一致
+  let v = c.field === 'confidence' ? Number(t.confidence) : t[c.field === 'type' ? 'dc_type' : `dc_${c.field}`];
+  if (typeof v !== 'number' || !Number.isFinite(v)) return false;
+  if (c.value >= 0 && c.field === 'language' && v < 0) v = 1 + v;
+  const ref = c.value / 100;
+  return c.op === '<' ? v < ref : c.op === '>' ? v > ref : Math.abs(v - ref) <= 5e-4;
+}
+function localMatch(t, body) {
+  const kw = (body.keyword || '').trim().toLowerCase();
+  if (kw) {
+    const parts = kw.split(/\s+/);
+    const hit = t.paths.some(p => {
+      let base = String(p).replace(/\\/g, '/').split('/').pop() || '';
+      const i = base.lastIndexOf('.');
+      if (i > 0) base = base.slice(0, i);
+      base = base.toLowerCase();
+      return parts.every(part => base.includes(part));
+    });
+    if (!hit) return false;
+  }
+  if (body.tags.some(c => localTagPresent(t, c.name) === !!c.negate)) return false;
+  if (body.categories.some(c => !localCatOk(t, c))) return false;
+  return true;
+}
+function enterLocalSearch() {
+  localMode = true;
+  localRows = allTracks.filter(t => localMatch(t, searchBody()));
+  renderLocalPage();
+}
+function renderLocalPage() {
+  const pages = Math.max(1, Math.ceil(localRows.length / mainPageSize));
+  if (curPage > pages) curPage = pages;
+  pageRows = localRows.slice((curPage - 1) * mainPageSize, curPage * mainPageSize);
+  pageHasMore = false;
+  pageTotal = localRows.length; // 本地全量已知，无 ∞ 态
   renderTracksPage();
   verifyCurrentPage();
+}
+function pageCacheKey(pageNo) {
+  return JSON.stringify(committedBody) + '|' + mainPageSize + '|' + pageNo;
+}
+async function fetchPageData(pageNo) {
+  const body = committedBody;
+  const resp = await postJSON('api/tracks/page', {...body, offset: (pageNo - 1) * mainPageSize, limit: mainPageSize});
+  return {rows: mergeTracks(resp.tracks || [], resp.files || []), hasMore: !!resp.has_more};
+}
+async function prefetchNextPage(btn) {
+  if (!btn || btn.disabled || btn.dataset.prefetched || pageLoading || localMode) return;
+  const pages = pageTotal != null ? Math.max(1, Math.ceil(pageTotal / mainPageSize)) : 0;
+  if (pages ? curPage >= pages : !pageHasMore) return;
+  btn.dataset.prefetched = '1';
+  const key = pageCacheKey(curPage + 1);
+  if (pageCache.has(key)) return;
+  try { pageCache.set(key, await fetchPageData(curPage + 1)); } catch {}
+}
+async function loadMainPage() {
+  if (localMode) { renderLocalPage(); return; } // 本地过滤态：翻页在本地完成，不查数据库
+  const seq = ++mainPageSeq;
+  pageLoading = true;
+  renderMainPager();
+  try {
+    const key = pageCacheKey(curPage);
+    let data = pageCache.get(key);
+    if (!data) { data = await fetchPageData(curPage); pageCache.set(key, data); }
+    if (seq !== mainPageSeq) return;
+    pageRows = data.rows;
+    pageHasMore = data.hasMore;
+    if (!pageRows.length && curPage > 1) { curPage--; return loadMainPage(); }
+    renderTracksPage();
+    verifyCurrentPage();
+    startTotalCount();
+  } catch (err) {
+    if (seq !== mainPageSeq) return;
+    toast('曲目列表加载失败：' + err.message, 'error');
+  } finally {
+    if (seq === mainPageSeq) { pageLoading = false; renderMainPager(); }
+  }
+}
+function startTotalCount() {
+  const body = committedBody;
+  const key = JSON.stringify(body);
+  if (key === countKey && (countFlight || pageTotal !== null)) return;
+  countKey = key;
+  pageTotal = null;
+  renderTracksPage();
+  countFlight = postJSON('api/tracks/count', body).then(resp => {
+    if (JSON.stringify(body) !== countKey) return;
+    pageTotal = Number(resp.total) || 0;
+    renderTracksPage();
+  }).catch(() => {
+    if (JSON.stringify(body) === countKey) { pageTotal = null; renderTracksPage(); }
+  }).finally(() => {
+    if (JSON.stringify(body) === countKey) countFlight = null;
+  });
+}
+async function waitForTotalOnInfinity() {
+  if (!countFlight) startTotalCount();
+  const flight = countFlight;
+  if (!flight) return;
+  const btn = document.querySelector('#tracksPager button[data-pg="infinity"]');
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  try { await flight.catch(() => {}); } finally { renderTracksPage(); }
+}
+document.getElementById('tracksPager').addEventListener('mouseover', e => {
+  const b = e.target.closest('button[data-pg="next"]');
+  if (b) prefetchNextPage(b);
 });
-/* ===== 标签框 / 分类框 chip 编辑器 + 服务端搜索（GUI规范.md §6.3 v1.62） =====
+document.getElementById('tracksPager').addEventListener('click', e => {
+  const b = e.target.closest('button[data-pg]');
+  if (!b || b.disabled || searchLoading || pageLoading) return;
+  if (b.dataset.pg === 'infinity') { waitForTotalOnInfinity(); return; }
+  const pages = pageTotal != null ? Math.max(1, Math.ceil(pageTotal / mainPageSize)) : 0;
+  if (b.dataset.pg === 'next') {
+    if (pages ? curPage >= pages : !pageHasMore) return;
+    curPage++;
+  } else {
+    if (curPage <= 1) return;
+    curPage--;
+  }
+  loadMainPage();
+});
+// 键盘翻页（v1.86）：曲目页内焦点不在输入控件且无弹窗时，[ ; , 上一页、] . ' 下一页，与点击分页器按钮同路径
+document.addEventListener('keydown', e => {
+  const pg = { '[': 'prev', ']': 'next', ',': 'prev', '.': 'next', ';': 'prev', "'": 'next' }[e.key];
+  if (!pg || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  if (document.getElementById('page-tracks').classList.contains('hidden')) return;
+  const t = e.target;
+  if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+  if (isModalOpen()) return;
+  const b = document.querySelector(`#tracksPager button[data-pg="${pg}"]`);
+  if (!b || b.disabled) return;
+  e.preventDefault();
+  b.click();
+});
+/* ===== 标签框 / 分类框 chip 编辑器 + 两段式搜索（GUI规范.md §6.3 v1.62 / v1.87） =====
    标签框：条件间全部 AND，chip 用「是/非」切换排除，`,` `;` 空格分隔符即时生成标签，文字不可改写，
            空输入框退格进入选中态、再退格删除；无待完成文字时回车触发「搜索」。
    分类框：连续键入「分类名 → 比较符（< = >；空格==、,=<、.=>）→ 数字(-100–100，满 3 位或超界自动完成)
            → 分隔符完成」，点击已完成 chip 循环切换比较符（= → < → >）；退格/取消草稿见各事件。
-   两框与关键字之间 AND。点「搜索」提交后端 api/tracks/search 取库内最新结果（搜索结果模式）。 */
+   两框与关键字之间 AND。条件变化只做本地过滤（v1.87），点「搜索」按同一套服务端分页重新取数（GUI规范 v1.83）。 */
 const tagBox = document.getElementById('tagChipsBox');
 const tagInput = document.getElementById('tagSearchInput');
 const tagChipsEl = document.getElementById('tagChips');
@@ -765,21 +914,19 @@ let tagSel = -1;          // 标签 chip 键盘选中态索引（首次退格仅
 let tagFirstSuggest = ''; // 当前建议面板的第一项（回车优先添加）
 
 function onSearchCondChange() {
-  // 结果模式下清空全部三框条件即退出结果模式（v1.70，「清除搜索」按钮已移除）
-  if (searchResults && !hasSearchConds()) { exitSearch(); return; }
-  curPage = 1;
-  renderTracksPage();
-  verifyCurrentPage();
   refreshBoxClears();
+  enterLocalSearch(); // v1.87：条件变化立即本地过滤，点「搜索」/回车才查数据库
 }
 
 /* ---- 关键字框：监听须在 kwSearchInput / kwClearBtn 声明之后注册（TDZ 会中断整个模块） ---- */
 kwSearchInput.addEventListener('input', e => {
   trackSearch = e.target.value;
-  curPage = 1;
-  renderTracksPage();
-  verifyCurrentPage();
-  refreshBoxClears();
+  onSearchCondChange();
+});
+// 关键字框回车（v1.87 两段式）：等同点「搜索」，提交条件并查询数据库
+kwSearchInput.addEventListener('keydown', e => {
+  if (e.isComposing) return;
+  if (e.key === 'Enter') { e.preventDefault(); searchBtn.click(); }
 });
 // 关键字框清除按钮：清空关键字并恢复全量过滤
 kwClearBtn.addEventListener('click', () => {
@@ -1197,42 +1344,23 @@ catClearBtn.addEventListener('click', () => {
   catInput.focus();
 });
 
-/* ---- 服务端搜索与结果模式 ---- */
-function exitSearch() {
-  searchResults = null;
-  curPage = 1;
-  renderTracksPage();
-  verifyCurrentPage();
-  refreshBoxClears();
-}
-searchBtn.addEventListener('click', async () => {
+/* ---- 搜索按钮：提交当前条件并按服务端分页取数（GUI规范.md §6.3 v1.83 / v1.87 两段式） ---- */
+async function runSearch() {
   if (searchLoading) return;
-  const body = {
-    keyword: trackSearch.trim(),
-    tags: tagConds.map(c => ({name: c.name, negate: !!c.negate})),
-    categories: catConds.map(c => ({field: c.field, op: c.op, value: c.value}))
-  };
-  // 无任何条件时等同清除搜索，回到全量列表
-  if (!body.keyword && !body.tags.length && !body.categories.length) { exitSearch(); return; }
   searchLoading = true;
   setBtnLoading(searchBtn, '搜索中…');
   document.getElementById('tracks').innerHTML =
     `<tr><td colspan="6"><div class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div><div class="sk sk-row"></div></td></tr>`;
   document.getElementById('tracksPager').innerHTML = '';
-  try {
-    const resp = await postJSON('api/tracks/search', body);
-    searchResults = mergeTracks(resp.tracks || [], resp.files || []);
-    curPage = 1;
-    renderTracksPage();
-    verifyCurrentPage();
-    toast(`搜索完成：匹配 ${nf.format(searchResults.length)} 首`, 'success');
-  } catch (err) {
-    toast('搜索失败：' + err.message, 'error');
-  } finally {
-    searchLoading = false;
-    clearBtnLoading(searchBtn);
-  }
-});
+  localMode = false;
+  committedBody = searchBody(); // 提交当前三框条件，此后分页 / 计数 / 预取均按提交后的条件
+  clearPageCache();
+  curPage = 1;
+  countKey = '';
+  try { await loadMainPage(); }
+  finally { searchLoading = false; clearBtnLoading(searchBtn); }
+}
+searchBtn.addEventListener('click', runSearch);
 
 let _verifyTimer = null;
 // 按需校验当前页曲目的真实标签状态：仅曲目页可见时触发，把当前页 file_id 发给后端，
@@ -1240,8 +1368,7 @@ let _verifyTimer = null;
 async function verifyCurrentPage() {
   const page = document.getElementById('page-tracks');
   if (!page || page.classList.contains('hidden')) return;
-  const start = (curPage - 1) * pageSize;
-  const ids = displayBase().slice(start, start + pageSize).map(t => t.file_id).filter(Boolean);
+  const ids = pageRows.map(t => t.file_id).filter(Boolean);
   if (!ids.length) return;
   try {
     const resp = await postJSON('api/tracks/verify', { ids });
@@ -1418,7 +1545,8 @@ async function openReviewModal(track, ident) {
       setBtnLoading(okBtn, '保存中…');
       try {
         const resp = await postJSON('api/review', {...ident, labels, other_genre: otherGenre});
-        if (resp && resp.tag_error) toast('人工改判已保存，但标签写入失败：' + resp.tag_error, 'warn');
+        if (resp && resp.tag_pending) toast('人工改判已保存，标签后台写入', 'success');
+        else if (resp && resp.tag_error) toast('人工改判已保存，但标签写入失败：' + resp.tag_error, 'warn');
         else toast('人工改判已保存', 'success');
         armLockTimer(); // 改判属于有效操作，重置自动锁定计时
         document.removeEventListener('keydown', onKey, true);
@@ -2598,7 +2726,7 @@ document.getElementById('downloadModels').onclick = async () => {
   renderSettingsLock();
   try {
     const response = await fetch('api/models/download', {method: 'POST'});
-    if (!response.ok) throw new Error(await response.text());
+    if (!response.ok) throw new Error(await errText(response));
     const result = await response.json();
     renderModelStatus(result.status);
     toast(result.updated ? '模型已下载、校验并安装，后续识别将使用新模型' : '模型已是最新，无需更新', 'success');
@@ -2622,7 +2750,7 @@ document.getElementById('uploadModels').onclick = async () => {
   renderSettingsLock();
   try {
     const response = await fetch('api/models/upload', {method: 'POST', body: form});
-    if (!response.ok) throw new Error(await response.text());
+    if (!response.ok) throw new Error(await errText(response));
     const result = await response.json();
     renderModelStatus(result.status);
     partsInput.value = '';
@@ -2669,8 +2797,10 @@ async function loadSettings() {
   document.getElementById('idleTimeout').value = s.worker_idle_timeout || '600';
   document.getElementById('taskLimit').value = s.max_task_records || '50';
   document.getElementById('pageSize').value = s.tracks_page_size || '50';
+  document.getElementById('scanDepth').value = s.scan_max_depth || '6';
   const ps = parseInt(s.tracks_page_size, 10);
   pageSize = Number.isFinite(ps) && ps >= 5 ? ps : 50;
+  mainPageSize = calcMainPageSize();
   const scope = (s.track_lock_scope === undefined ? 'review,delete' : s.track_lock_scope).split(',');
   lockScope.review = scope.includes('review');
   lockScope.delete = scope.includes('delete');
@@ -2689,6 +2819,7 @@ for (const id of ['weightType', 'weightInstrument', 'weightMood', 'weightLanguag
 }
 document.getElementById('taskLimit').addEventListener('input', markDirty);
 document.getElementById('pageSize').addEventListener('input', markDirty);
+document.getElementById('scanDepth').addEventListener('input', markDirty);
 document.getElementById('lockTimeout').addEventListener('input', markDirty);
 document.getElementById('lockReview').addEventListener('change', markDirty);
 document.getElementById('lockDelete').addEventListener('change', markDirty);
@@ -2718,6 +2849,11 @@ document.getElementById('saveSettings').onclick = async () => {
     }
     weights[key] = String(v);
   }
+  const scanDepth = parseInt(document.getElementById('scanDepth').value, 10);
+  if (!Number.isInteger(scanDepth) || scanDepth < 1 || scanDepth > 20) {
+    toast('扫描最大层数需为 1–20 的整数', 'warn');
+    return;
+  }
   setBtnLoading(btn, '保存中…');
   try {
     const resp = await postJSON('api/settings', {
@@ -2729,6 +2865,7 @@ document.getElementById('saveSettings').onclick = async () => {
       worker_idle_timeout: document.getElementById('idleTimeout').value,
       max_task_records: document.getElementById('taskLimit').value,
       tracks_page_size: document.getElementById('pageSize').value,
+      scan_max_depth: String(scanDepth),
       track_lock_timeout: document.getElementById('lockTimeout').value,
       track_lock_scope: [
         document.getElementById('lockReview').checked ? 'review' : '',
@@ -2745,8 +2882,11 @@ document.getElementById('saveSettings').onclick = async () => {
     // 每页条数与锁定范围立即生效
     const ps = parseInt(document.getElementById('pageSize').value, 10);
     pageSize = Number.isFinite(ps) && ps >= 5 ? ps : 50;
+    mainPageSize = calcMainPageSize();
     curPage = 1;
-    renderTracksPage();
+    countKey = '';
+    clearPageCache();
+    loadMainPage();
     lockScope.review = document.getElementById('lockReview').checked;
     lockScope.delete = document.getElementById('lockDelete').checked;
     const lt = parseInt(document.getElementById('lockTimeout').value, 10);
@@ -2775,7 +2915,7 @@ document.getElementById('pickDirBtn').onclick = async () => {
 };
 
 /* ===== 数据加载（§7.1：分档轮询、single-flight、签名比对与操作保护） ===== */
-let lastHomeSig = null, lastTableSig = null, pollFailing = false;
+let lastHomeSig = null, lastTableSig = null;
 let latestTableData = null, pollTrackCount = 0, pollTaskActive = false;
 let pollTimer = 0, dataLoadFlight = null, dataLoadQueued = false;
 function hideSkeleton() {
@@ -2792,9 +2932,8 @@ function schedulePoll() {
   if (document.hidden) return;
   pollTimer = setTimeout(() => {
     pollTimer = 0;
-    loadData().catch(e => {
-      if (!pollFailing) { pollFailing = true; toast(e.message, 'error'); }
-    });
+    // 后台轮询失败静默重试：不弹 Toast、不写通知历史（GUI规范 §7.1）
+    loadData().catch(() => {});
   }, pollIntervalMs());
 }
 function loadData() {
@@ -2820,12 +2959,15 @@ function renderLatestTable() {
   renderTasks(d.taskList, d.currentTask);
   lastTableSig = d.sig;
   pendingVerifyRender = false;
+  if (localMode) { enterLocalSearch(); return; } // 本地过滤态：用最新全量数据重新过滤，不查数据库
+  clearPageCache();
+  countKey = '';
+  loadMainPage();
 }
 async function fetchAndRenderData() {
   const [tracks, files, tasks, current] = await Promise.all([
     getJSON('api/tracks'), getJSON('api/files'), getJSON('api/tasks'), getJSON('api/tasks/current')
   ]);
-  pollFailing = false;
   const trackList = tracks || [], fileList = files || [], taskList = tasks || [], currentTask = current || {};
   pollTrackCount = trackList.length;
   pollTaskActive = taskList.some(t => t.status === 'queued' || t.status === 'running');
@@ -2839,6 +2981,18 @@ async function fetchAndRenderData() {
   verifyCurrentPage(); // 曲目页可见时按需校验当前页真实标签状态
 }
 document.getElementById('refreshBtn').onclick = () => loadData().catch(e => toast(e.message, 'error'));
+let mainResizeTimer = 0;
+window.addEventListener('resize', () => {
+  clearTimeout(mainResizeTimer);
+  mainResizeTimer = setTimeout(() => {
+    const next = calcMainPageSize();
+    if (next === mainPageSize || isModalOpen() || gridDrag || reviewHoverBtn) return;
+    mainPageSize = next;
+    curPage = 1;
+    clearPageCache();
+    loadMainPage();
+  }, 200);
+});
 (async () => {
   try { await loadSettings(); await loadData(); }
   catch (e) { toast(e.message, 'error'); }
@@ -2848,6 +3002,150 @@ document.addEventListener('visibilitychange', () => {
   document.body.classList.toggle('doc-hidden', document.hidden); // v1.54：文档后台时暂停试听音符动画
   if (document.hidden) { clearTimeout(pollTimer); pollTimer = 0; }
   else loadData().catch(() => {});
+});
+
+/* ===== 通知历史浮钮与面板（§6.6 v1.89，v1.90 缩小，v1.91 边缘吸附） =====
+   toast 经 core.js 同步记录进内存 toastLog（上限 50 条），浮钮可拖动、
+   靠近左右边缘自动吸附（未激活露出 1/3 圆，悬停弹出、移开收回），
+   点击查看历史；error/warn 在面板关闭期间累计未读徽标，打开即清零。 */
+const notifFab = document.getElementById('notifFab');
+const notifPanel = document.getElementById('notifPanel');
+const notifList = document.getElementById('notifList');
+const notifBadge = document.getElementById('notifBadge');
+notifFab.insertAdjacentHTML('afterbegin', icon('bell', 16)); // v1.90 修正：浮钮 bell 图标注入
+const NOTIF_IC = {success: 'check', error: 'alert', warn: 'alert', info: 'info'};
+let notifUnread = 0;
+let notifDrag = null;
+let notifDock = null; // 'left' / 'right' / null：吸附边；null 为自由位置
+const fmtNotifTime = ts => new Date(ts).toLocaleTimeString('zh-CN', {hour12: false});
+function notifScrollbarW() { // 根滚动条宽度：绘制在 fixed 元素之上，会遮挡贴右缘的浮钮，吸附/弹出位置需实时让出
+  return Math.max(0, window.innerWidth - document.documentElement.clientWidth);
+}
+function notifPeekX() { // 悬停弹出位置：贴边完整可见（不留边距，保证露出区指针弹出后仍在按钮下方，防往复跳动）；右缘让出根滚动条宽度
+  return notifDock === 'left' ? 0 : window.innerWidth - notifFab.offsetWidth - notifScrollbarW();
+}
+function notifDockX() { // 吸附隐藏位置：滚动条右侧露出 18px（半圆，v1.95 由 1/3 圆 12px 加大）
+  return notifDock === 'left' ? -notifFab.offsetWidth + 18 : window.innerWidth - 18 - notifScrollbarW();
+}
+function applyNotifX(x) { notifFab.style.left = x + 'px'; notifFab.style.right = 'auto'; notifFab.style.bottom = 'auto'; }
+function clampFabPos() {
+  const w = notifFab.offsetWidth, h = notifFab.offsetHeight;
+  const x = Math.min(Math.max(notifFab.offsetLeft, 8), Math.max(window.innerWidth - w - 8 - notifScrollbarW(), 8));
+  const y = Math.min(Math.max(notifFab.offsetTop, 8), Math.max(window.innerHeight - h - 8, 8));
+  notifFab.style.left = x + 'px'; notifFab.style.top = y + 'px';
+  notifFab.style.right = 'auto'; notifFab.style.bottom = 'auto';
+}
+function saveNotifPos() {
+  try { localStorage.setItem('notifFabPos', JSON.stringify({x: notifFab.offsetLeft, y: notifFab.offsetTop, dock: notifDock})); } catch (e) {}
+}
+function setNotifDock(side, y) {
+  notifDock = side;
+  notifFab.classList.toggle('dock-left', side === 'left');
+  notifFab.classList.toggle('dock-right', side === 'right');
+  if (side) {
+    applyNotifX(notifDockX());
+    const h = notifFab.offsetHeight;
+    notifFab.style.top = Math.min(Math.max(y, 8), Math.max(window.innerHeight - h - 8, 8)) + 'px';
+  }
+  saveNotifPos();
+}
+function closeNotifPanel() {
+  notifPanel.hidden = true;
+  if (notifDock) applyNotifX(notifDockX()); // 面板关闭后回到吸附隐藏态
+}
+function renderNotifPanel() {
+  notifList.innerHTML = toastLog.length ? toastLog.map(e =>
+    `<div class="notif-item notif-item-${e.type}"><span class="notif-ic">${icon(NOTIF_IC[e.type] || 'info', 14)}</span>` +
+    `<div class="notif-body"><div class="notif-msg">${esc(e.msg)}</div><div class="notif-time">${fmtNotifTime(e.at)}</div></div></div>`
+  ).join('') : '<div class="notif-empty">暂无通知记录</div>';
+}
+function notifClearUnread() { notifUnread = 0; notifBadge.hidden = true; }
+notifFab.addEventListener('pointerdown', e => {
+  if (e.button !== 0) return;
+  notifFab.classList.add('dragging');
+  let r = notifFab.getBoundingClientRect();
+  if (notifDock) { applyNotifX(notifPeekX()); r = notifFab.getBoundingClientRect(); } // 吸附态先弹出再拖
+  notifDrag = {sx: e.clientX, sy: e.clientY, ox: e.clientX - r.left, oy: e.clientY - r.top, moved: false};
+  notifFab.setPointerCapture(e.pointerId);
+});
+notifFab.addEventListener('pointermove', e => {
+  if (!notifDrag) return;
+  if (!notifDrag.moved && Math.hypot(e.clientX - notifDrag.sx, e.clientY - notifDrag.sy) < 6) return;
+  notifDrag.moved = true;
+  notifFab.style.left = (e.clientX - notifDrag.ox) + 'px';
+  notifFab.style.top = (e.clientY - notifDrag.oy) + 'px';
+  notifFab.style.right = 'auto'; notifFab.style.bottom = 'auto';
+  clampFabPos();
+});
+notifFab.addEventListener('pointerup', () => {
+  if (!notifDrag) return;
+  const moved = notifDrag.moved;
+  notifDrag = null;
+  notifFab.classList.remove('dragging');
+  if (moved) {
+    clampFabPos();
+    const x = notifFab.offsetLeft, w = notifFab.offsetWidth;
+    if (x <= 24) setNotifDock('left', notifFab.offsetTop);
+    else if (x + w >= window.innerWidth - 24) setNotifDock('right', notifFab.offsetTop);
+    else { notifDock = null; notifFab.classList.remove('dock-left', 'dock-right'); saveNotifPos(); }
+  } else {
+    notifPanel.hidden ? (renderNotifPanel(), notifClearUnread(), notifPanel.hidden = false)
+                      : closeNotifPanel();
+  }
+});
+// v1.96：吸附态悬停弹出/收回（接近感应在 fnOS WebView 下不触发，已实测确认，仍用 hover 事件）。
+// 防抖关键：弹出位置贴边完整可见——露出半圆区的指针弹出后仍在按钮下方，mouseleave 不会因按钮
+// 移出指针下方被误触发，弹出/收回往复跳动在几何上不成立；移开延迟 250ms 收回，期间重新进入取消。
+let notifRetractTimer = null;
+notifFab.addEventListener('mouseenter', () => {
+  if (!notifDock || notifDrag || !notifPanel.hidden) return;
+  clearTimeout(notifRetractTimer);
+  applyNotifX(notifPeekX());
+});
+notifFab.addEventListener('mouseleave', () => {
+  if (!notifDock || notifDrag || !notifPanel.hidden) return;
+  clearTimeout(notifRetractTimer);
+  notifRetractTimer = setTimeout(() => {
+    notifRetractTimer = null;
+    if (notifDock && !notifDrag && notifPanel.hidden) applyNotifX(notifDockX());
+  }, 250);
+});
+try {
+  const pos = JSON.parse(localStorage.getItem('notifFabPos') || 'null');
+  if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+    applyNotifX(pos.x); notifFab.style.top = pos.y + 'px';
+    if (pos.dock === 'left' || pos.dock === 'right') setNotifDock(pos.dock, pos.y);
+    else { notifDock = null; clampFabPos(); }
+  }
+} catch (e) {}
+document.getElementById('notifClose').addEventListener('click', closeNotifPanel);
+document.getElementById('notifClear').addEventListener('click', () => { clearToastLog(); renderNotifPanel(); });
+document.addEventListener('pointerdown', e => {
+  if (notifPanel.hidden || notifPanel.contains(e.target) || notifFab.contains(e.target)) return;
+  closeNotifPanel();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !notifPanel.hidden && !isModalOpen()) closeNotifPanel();
+});
+window.addEventListener('resize', () => {
+  if (notifDock) { // 吸附态重新贴合边缘，只钳制垂直位置（不钳 x，避免抵消吸附）
+    applyNotifX(notifDockX());
+    const h = notifFab.offsetHeight;
+    notifFab.style.top = Math.min(Math.max(notifFab.offsetTop, 8), Math.max(window.innerHeight - h - 8, 8)) + 'px';
+  } else clampFabPos();
+});
+// 根滚动条出现/消失（内容增减、切页）不触发 resize 事件，用 ResizeObserver 在闲置吸附态重新贴合，
+// 保证露出的 18px 始终落在滚动条右侧；悬停弹出 / 拖动 / 面板打开期间不打扰
+new ResizeObserver(() => {
+  if (notifDock && !notifDrag && notifPanel.hidden && !notifFab.matches(':hover')) applyNotifX(notifDockX());
+}).observe(document.documentElement);
+onToast(entry => {
+  if (notifPanel.hidden && (entry.type === 'error' || entry.type === 'warn')) {
+    notifUnread++;
+    notifBadge.textContent = notifUnread > 99 ? '99+' : String(notifUnread);
+    notifBadge.hidden = false;
+  }
+  if (!notifPanel.hidden) renderNotifPanel();
 });
 </script>
 </body>

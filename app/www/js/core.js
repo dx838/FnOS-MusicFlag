@@ -34,7 +34,8 @@ export const ICONS = {
   chevR: '<path d="M9.5 5.5 16 12l-6.5 6.5"/>',
   pause: '<rect x="7" y="5" width="3.5" height="14" rx="1"/><rect x="13.5" y="5" width="3.5" height="14" rx="1"/>',
   play: '<path d="M7.5 5.5v13l10.5-6.5z"/>',
-  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/>'
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/>',
+  bell: '<path d="M6 10a6 6 0 0 1 12 0c0 4 1.5 5.5 2.5 6.5H3.5C4.5 15.5 6 14 6 10z"/><path d="M10 19.5a2.2 2.2 0 0 0 4 0"/>'
 };
 export const icon = (name, size = 16) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.info}</svg>`;
 export const emptyArt = () => `<span class="empty-art">
@@ -78,12 +79,24 @@ DIMS.forEach(d => d.codes.forEach(c => managedGenres.add(dimLabel(d.field, c))))
 export const isManagedOtherGenre = value => value.startsWith('MC-') || managedGenres.has(value);
 export const nf = new Intl.NumberFormat('zh-CN');
 
+// 错误响应统一为 JSON {"error": msg}（main.go failJSON/writeJSON）；兼容旧纯文本错误体
+export async function errText(r) {
+  const t = await r.text();
+  try { const j = JSON.parse(t); if (j && j.error) return j.error; } catch (e) {}
+  // 非 JSON 响应体（统一网关/nginx 的 HTML 错误页）不原样展示，转为简短提示（GUI规范 §5.8）
+  if (/^\s*</.test(t)) {
+    if (r.status === 401 || r.status === 403) return `请求被网关拒绝（HTTP ${r.status}），可能是飞牛登录状态已失效，请刷新页面或重新登录飞牛后重试`;
+    if (r.status >= 500) return `服务暂时不可用（HTTP ${r.status}），请稍后重试`;
+    return `请求失败（HTTP ${r.status}）`;
+  }
+  return t;
+}
 export async function getJSON(url) {
-  const r = await fetch(url); if (!r.ok) throw new Error(await r.text()); return r.json();
+  const r = await fetch(url); if (!r.ok) throw new Error(await errText(r)); return r.json();
 }
 export async function postJSON(url, body) {
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
-  if (!r.ok) throw new Error(await r.text()); return r.json();
+  if (!r.ok) throw new Error(await errText(r)); return r.json();
 }
 export function esc(s) { return String(s || '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 // 复制文本到剪贴板：iframe / 非安全上下文下 Clipboard API 可能不可用，回退 execCommand
@@ -115,6 +128,14 @@ export function fmtDuration(sec) {
 }
 
 /* ===== Toast / Modal / 按钮加载态（§5.8，替代原生 alert/confirm） ===== */
+// 通知历史（§6.6 v1.89）：toast 同步记录进内存环形缓冲，供通知浮钮回看。
+// 仅前端内存态，刷新即清空，不请求服务端。
+export const toastLog = [];
+const TOAST_LOG_MAX = 50;
+const toastListeners = new Set();
+export function onToast(fn) { toastListeners.add(fn); }
+export function clearToastLog() { toastLog.length = 0; }
+
 export function toast(msg, type = 'info') {
   const wrap = document.getElementById('toasts');
   const el = document.createElement('div');
@@ -130,6 +151,10 @@ export function toast(msg, type = 'info') {
   el.addEventListener('mouseenter', () => clearTimeout(timer));
   el.addEventListener('mouseleave', () => { timer = setTimeout(remove, 1500); });
   wrap.appendChild(el);
+  const entry = {type: cls, msg: String(msg), at: Date.now()};
+  toastLog.unshift(entry);
+  if (toastLog.length > TOAST_LOG_MAX) toastLog.length = TOAST_LOG_MAX;
+  toastListeners.forEach(fn => { try { fn(entry); } catch (e) {} });
 }
 export function openModal({title, body, confirmText = '确定', cancelText = '取消', danger = false} = {}) {
   return new Promise(resolve => {

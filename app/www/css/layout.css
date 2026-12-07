@@ -4,7 +4,8 @@ main { padding:20px 24px; max-width:1280px; margin:auto; }
 .page:not(.hidden) { animation:mf-page .18s ease-out; }
 section.panel { background:var(--surface); border:1px solid var(--border); border-radius:var(--r-card); padding:20px; box-shadow:var(--shadow-card); margin-bottom:16px; }
 .panel-head { display:flex; align-items:center; gap:10px; margin-bottom:14px; flex-wrap:wrap; }
-.panel-head h2 { color:var(--text); }
+/* 标题恒在图标右侧：panel-title 弹性收缩（v1.92），提示文字在其内换行，h2 禁止换行 */
+.panel-head h2 { color:var(--text); white-space:nowrap; }
 .p-ic { width:28px; height:28px; border-radius:8px; display:inline-flex; align-items:center; justify-content:center; flex:none; background:var(--surface-2); color:var(--pc, var(--accent)); background:color-mix(in srgb, var(--pc, var(--accent)) 14%, transparent); }
 .p-ic.ic-type { --pc:#E50F62; } :root[data-theme="dark"] .p-ic.ic-type { --pc:#F774A6; }
 .p-ic.ic-orange { --pc:#F78719; }
@@ -12,6 +13,7 @@ section.panel { background:var(--surface); border:1px solid var(--border); borde
 .p-ic.ic-indigo { --pc:#484BDE; } :root[data-theme="dark"] .p-ic.ic-indigo { --pc:#8E8CFF; }
 .p-ic.ic-neutral { --pc:#626C80; } :root[data-theme="dark"] .p-ic.ic-neutral { --pc:#969FB8; }
 .panel-meta { margin-left:auto; font-size:12px; color:var(--text-3); }
+.panel-title { flex:1 1 0; min-width:0; }
 .panel-title p { margin:2px 0 0; font-size:12px; color:var(--text-3); }
 .sec-no { font-family:var(--font-mono); font-size:12px; font-weight:600; color:var(--text-3); }
 
