@@ -1,5 +1,5 @@
 appname=MusicFlag
-version=1.00.153
+version=1.00.188
 display_name=音乐智能分类
 desc=本地音乐 AI 智能分类：扫描 NAS 曲库，用内置模型本地推理识别纯音乐/有声音乐及乐器、情绪、语言、节奏五维特征，按可配置权重与置信度门槛自动写入 Genre 标签；支持在线试听、人工改判、结构化搜索、定时任务与模型分包更新，全程本地处理、数据不出 NAS。
 source=thirdparty
@@ -15,4 +15,4 @@ install_dep_apps=python312
 ctl_stop=true
 disable_authorization_path=false
 micro_app=true
-changelog="""153 设置页「扫描最大层数」数值改为居中显示，左内距与右侧单位占位对称。"""
+changelog="""188 归并同一 audio_hash 的多条曲目并建唯一索引，修正内容替换归属与查询失败处理。"""
