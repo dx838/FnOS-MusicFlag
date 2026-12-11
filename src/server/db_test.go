@@ -2,6 +2,7 @@ package server
 
 import (
 	"database/sql"
+	"errors"
 	"math"
 	"path/filepath"
 	"testing"
@@ -160,6 +161,63 @@ func openTestStore(t *testing.T) *Store {
 	return store
 }
 
+func TestGetSettingCache(t *testing.T) {
+	store := openTestStore(t)
+
+	if got := store.GetSetting("nonexistent_key", "fallback"); got != "fallback" {
+		t.Fatalf("missing key = %q, want fallback", got)
+	}
+	if err := store.SetSetting("nonexistent_key", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetSetting("nonexistent_key", "fallback"); got != "v1" {
+		t.Fatalf("after set = %q, want v1", got)
+	}
+	if err := store.SetSetting("nonexistent_key", "v2"); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.GetSetting("nonexistent_key", "fallback"); got != "v2" {
+		t.Fatalf("after update = %q, want v2", got)
+	}
+}
+
+func TestListAutoStartableTasksInterrupted(t *testing.T) {
+	store := openTestStore(t)
+
+	// 升级重启前正在运行的任务：恢复后应可自动续跑
+	running, err := store.CreateTaskWithParams("scan", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTaskStatus(running, "running", ""); err != nil {
+		t.Fatal(err)
+	}
+	n, err := store.RecoverInterruptedTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("RecoverInterruptedTasks affected %d tasks, want 1", n)
+	}
+
+	// 手动暂停的任务不允许自动恢复
+	manual, err := store.CreateTaskWithParams("scan", "{}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetTaskStatus(manual, "paused", "manual"); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := store.ListAutoStartableTasks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != running {
+		t.Fatalf("ListAutoStartableTasks = %v, want [%d]", ids, running)
+	}
+}
+
 func TestTrackConfidenceStoredAsMillionScaledIntegers(t *testing.T) {
 	store := openTestStore(t)
 	language := -0.3
@@ -311,5 +369,89 @@ func TestListPendingReviewWritebacks(t *testing.T) {
 	}
 	if len(ids) != 1 || ids[0] != pending.FileID {
 		t.Fatalf("pending ids = %v, want [%s]", ids, pending.FileID)
+	}
+}
+
+func TestEnsureAudioHashUniqueMergesLegacyDuplicates(t *testing.T) {
+	store := openTestStore(t)
+	// 模拟历史库：先去掉唯一索引，再写入多个共用 audio_hash 的曲目。
+	if _, err := store.db.Exec(`DROP INDEX idx_tracks_audio_hash`); err != nil {
+		t.Fatal(err)
+	}
+	tracks := []Track{
+		{FileID: "a-old", AudioHash: "hash-a", FilePath: "/music/a-old.flac", CreatedAt: 100},
+		{FileID: "a-new", AudioHash: "hash-a", FilePath: "/music/a-new.flac", CreatedAt: 200},
+		{FileID: "b-old", AudioHash: "hash-b", FilePath: "/music/b-old.flac", CreatedAt: 100},
+		// 人工改判优先于创建时间
+		{FileID: "b-manual", AudioHash: "hash-b", FilePath: "/music/b-manual.flac", CreatedAt: 200, ManualReview: 1},
+	}
+	for _, tr := range tracks {
+		if err := store.UpsertTrack(tr); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.UpsertFile(tr.FilePath, tr.FileID, "md5-"+tr.FileID, 1, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`INSERT INTO tag_backup(file_id,format,original_genre,created_at) VALUES
+		('b-manual','mp3','["mp3"]',1),('b-old','flac','["flac"]',1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.ensureAudioHashUnique(); err != nil {
+		t.Fatal(err)
+	}
+	// 幂等：唯一索引已存在时再次调用不改动数据。
+	if err := store.ensureAudioHashUnique(); err != nil {
+		t.Fatal(err)
+	}
+
+	gotA, err := store.FindTrackByAudioHash("hash-a")
+	if err != nil || gotA.FileID != "a-old" {
+		t.Fatalf("hash-a keep = %q, %v; want a-old", gotA.FileID, err)
+	}
+	gotB, err := store.FindTrackByAudioHash("hash-b")
+	if err != nil || gotB.FileID != "b-manual" {
+		t.Fatalf("hash-b keep = %q, %v; want b-manual", gotB.FileID, err)
+	}
+	if _, err := store.FindTrackByFileID("a-new"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dropped track a-new still present: %v", err)
+	}
+	files, err := store.ListFilesByFileID("a-old")
+	if err != nil || len(files) != 2 {
+		t.Fatalf("a-old copies = %d, %v; want 2", len(files), err)
+	}
+	var backups int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM tag_backup WHERE file_id='b-manual'`).Scan(&backups); err != nil {
+		t.Fatal(err)
+	}
+	if backups != 2 {
+		t.Fatalf("b-manual backups = %d, want 2", backups)
+	}
+	// 唯一索引生效：再为同一内容插入新 file_id 必须失败。
+	if err := store.UpsertTrack(Track{FileID: "a-dup", AudioHash: "hash-a", FilePath: "/music/dup.flac"}); err == nil {
+		t.Fatal("duplicate audio_hash insert succeeded, want unique constraint error")
+	}
+}
+
+func TestReleaseTrackPathRepointsSurvivingTrack(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.UpsertTrack(Track{FileID: "keep", AudioHash: "hash-keep", FilePath: "/music/a.flac",
+		FileSize: 1, Mtime: 1, MD5: "md5-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertFile("/music/b.flac", "keep", "md5-b", 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	// /music/a.flac 内容被替换并改归属到其它曲目后，keep 应改指向剩余副本 b。
+	if err := store.ReleaseTrackPath("keep", "/music/a.flac"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.FindTrackByFileID("keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.FilePath != "/music/b.flac" || got.FileSize != 2 || got.Mtime != 2 || got.MD5 != "md5-b" {
+		t.Fatalf("surviving track = %+v, want repointed to b", got)
 	}
 }

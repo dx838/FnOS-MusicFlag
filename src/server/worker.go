@@ -26,6 +26,10 @@ type Worker struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	lastUsed time.Time
+	// idleTimer 为空闲回收的单次定时器：Worker 拉起或每次使用后重新上膛，
+	// 空闲达到 IdleTimeout 时触发一次回收（终止进程、回收僵尸、清理 socket）。
+	// 无周期轮询，Worker 退出后不再有任何唤醒。
+	idleTimer *time.Timer
 }
 
 // Response is the minimal protocol shared with the echo worker.
@@ -88,6 +92,8 @@ func (w *Worker) CallContext(ctx context.Context, req map[string]any) (Response,
 	resp, err := w.callLockedCtx(ctx, req, timeout)
 	if err == nil {
 		w.lastUsed = time.Now()
+		// 每次成功使用后重新上膛空闲定时器，使空闲回收从最后一次使用重新计时
+		w.armIdleLocked()
 	}
 	return resp, err
 }
@@ -121,6 +127,8 @@ func (w *Worker) ensureLocked() error {
 		if err == nil {
 			_ = conn.Close()
 			w.lastUsed = time.Now()
+			// Worker 启动即上膛空闲定时器，空闲超时后由 idleCheck 回收
+			w.armIdleLocked()
 			return nil
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -187,6 +195,10 @@ func (w *Worker) callLockedCtx(ctx context.Context, req map[string]any, timeout 
 
 // killLocked 终止当前推理进程。调用方必须持有 w.mu。
 func (w *Worker) killLocked() {
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
+		w.idleTimer = nil
+	}
 	if w.cmd == nil || w.cmd.Process == nil {
 		return
 	}
@@ -202,30 +214,38 @@ func (w *Worker) Shutdown() error {
 		return nil
 	}
 	_, _ = w.callLocked(map[string]any{"cmd": "shutdown"}, time.Second)
-	_ = w.cmd.Process.Kill()
-	_ = w.cmd.Wait()
-	w.cmd = nil
+	w.killLocked()
 	_ = os.Remove(w.SocketPath)
 	return nil
 }
 
-// StartReaper is a Go-side backup for the worker's own idle timeout.
-func (w *Worker) StartReaper(done <-chan struct{}) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return
-		case <-ticker.C:
-			w.mu.Lock()
-			if w.cmd != nil && !w.lastUsed.IsZero() && time.Since(w.lastUsed) >= w.IdleTimeout {
-				_ = w.cmd.Process.Kill()
-				_ = w.cmd.Wait()
-				w.cmd = nil
-				_ = os.Remove(w.SocketPath)
-			}
-			w.mu.Unlock()
-		}
+// armIdleLocked 重新上膛空闲回收定时器。调用方必须持有 w.mu。
+// 单次定时器替代 1 秒周期 reaper：Worker 启动与每次使用后重新计时，
+// 触发时回收进程并清空定时器；Worker 空闲退出后不再有任何唤醒。
+func (w *Worker) armIdleLocked() {
+	if w.idleTimer != nil {
+		w.idleTimer.Stop()
 	}
+	w.idleTimer = time.AfterFunc(w.IdleTimeout, w.idleCheck)
+}
+
+// idleCheck 在空闲超时后回收 Worker：终止进程（若 Python 已自行退出则空转）、
+// 回收僵尸进程并清理 socket 文件。若距最后使用尚不足 IdleTimeout
+// （定时器与使用并发时），按剩余时长重新上膛。
+func (w *Worker) idleCheck() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.cmd == nil {
+		w.killLocked()
+		return
+	}
+	if remaining := w.IdleTimeout - time.Since(w.lastUsed); remaining > 0 {
+		if w.idleTimer != nil {
+			w.idleTimer.Stop()
+		}
+		w.idleTimer = time.AfterFunc(remaining, w.idleCheck)
+		return
+	}
+	w.killLocked()
+	_ = os.Remove(w.SocketPath)
 }

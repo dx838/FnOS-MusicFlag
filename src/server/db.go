@@ -6,10 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math"
 	"net/http"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -125,6 +126,13 @@ type TaskItem struct {
 // Store wraps the SQLite database.
 type Store struct {
 	db *sql.DB
+
+	// settingsMu 保护设置文件状态：设置持久化在设置 JSON 文件（见
+	// settingsfile.go），首次访问整表载入内存，之后读写不再触碰磁盘。
+	settingsMu     sync.Mutex
+	settingsPath   string
+	settingsData   map[string]string
+	settingsLoaded bool
 }
 
 func OpenDB(path string) (*Store, error) {
@@ -134,6 +142,13 @@ func OpenDB(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 空闲连接自动断开（磁盘休眠优化）：与 Worker 空闲超时对齐，无任何访问
+	// 10 分钟后连接池释放 SQLite 文件句柄，下次访问自动重开连接。WAL 是库
+	// 文件级持久属性、busy_timeout 走 DSN，新连接自动生效，无需重放 PRAGMA。
+	// 连接池只关闭空闲连接、从不关闭使用中的连接，断开瞬间有请求也安全。
+	db.SetConnMaxIdleTime(10 * time.Minute)
+	// SQLite 单写者模型，单连接串行化读写，避免多连接下的锁竞争。
+	db.SetMaxOpenConns(1)
 	pragma, err := sqlScripts.ReadFile("pragma.sql")
 	if err != nil {
 		_ = db.Close()
@@ -143,7 +158,10 @@ func OpenDB(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{
+		db:           db,
+		settingsPath: filepath.Join(filepath.Dir(path), settingsFileName),
+	}
 	if err := s.Migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -185,6 +203,120 @@ func (s *Store) Migrate() error {
 			return err
 		}
 	}
+	return s.ensureAudioHashUnique()
+}
+
+// ensureAudioHashUnique 保证 tracks.audio_hash 全局唯一：历史库或外部导入可能留下
+// 多个 file_id 共用同一内容摘要，先按 audio_hash 归并曲目，再建立唯一索引。
+// 已是唯一索引时只读一次 sqlite_master，不做表扫描（空闲零磁盘开销）。
+func (s *Store) ensureAudioHashUnique() error {
+	unique, exists, err := s.audioHashIndexState()
+	if err != nil {
+		return err
+	}
+	if exists && unique {
+		return nil
+	}
+	hashes, err := s.duplicateAudioHashes()
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, hash := range hashes {
+		if err := mergeAudioHashGroup(tx, hash); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS idx_tracks_audio_hash`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX idx_tracks_audio_hash ON tracks(audio_hash)`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// audioHashIndexState 报告 idx_tracks_audio_hash 是否存在、是否为唯一索引。
+func (s *Store) audioHashIndexState() (unique, exists bool, err error) {
+	var ddl string
+	err = s.db.QueryRow(`SELECT COALESCE(sql,'') FROM sqlite_master
+		WHERE type='index' AND name='idx_tracks_audio_hash'`).Scan(&ddl)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	return strings.Contains(strings.ToUpper(ddl), "UNIQUE"), true, nil
+}
+
+// duplicateAudioHashes 返回存在多条曲目的 audio_hash（正常情况下应为空）。
+func (s *Store) duplicateAudioHashes() ([]string, error) {
+	rows, err := s.db.Query(`SELECT audio_hash FROM tracks GROUP BY audio_hash HAVING COUNT(*) > 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		out = append(out, hash)
+	}
+	return out, rows.Err()
+}
+
+// mergeAudioHashGroup 把同一 audio_hash 的多条曲目归并到一条保留项：
+// 人工改判优先，其次最早创建（file_id 字典序兜底，保证每次结果一致）。
+// files / task_items / tag_backup 的关联改指向保留项后删除其余 tracks 行。
+func mergeAudioHashGroup(tx *sql.Tx, hash string) error {
+	rows, err := tx.Query(`SELECT file_id FROM tracks WHERE audio_hash=?
+		ORDER BY COALESCE(manual_review,0) DESC, COALESCE(created_at,0) ASC, file_id ASC`, hash)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(ids) < 2 {
+		return nil
+	}
+	keep := ids[0]
+	for _, drop := range ids[1:] {
+		if _, err := tx.Exec(`UPDATE files SET file_id=? WHERE file_id=?`, keep, drop); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE task_items SET file_id=? WHERE file_id=?`, keep, drop); err != nil {
+			return err
+		}
+		// 同一格式的备份保留保留项自己的原值，其余格式转移到保留项。
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO tag_backup(file_id,format,original_genre,created_at)
+			SELECT ?,format,original_genre,created_at FROM tag_backup WHERE file_id=?`, keep, drop); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM tag_backup WHERE file_id=?`, drop); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM tracks WHERE file_id=?`, drop); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -222,39 +354,38 @@ func (s *Store) columnExists(table, column string) (bool, error) {
 	return false, rows.Err()
 }
 
+// GetSetting 读取设置。设置持久化在设置 JSON 文件中（见 settingsfile.go），
+// 首次访问整表载入内存，之后读取均在内存进行，空闲期不产生磁盘 IO。
 func (s *Store) GetSetting(key, fallback string) string {
-	var value string
-	err := s.db.QueryRow("SELECT value FROM settings WHERE key = ?", key).Scan(&value)
-	if err != nil {
-		// 键不存在属正常，返回 fallback；其余 DB 错误留痕，避免配置静默重置难排查
-		if !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("get setting %s: %v", key, err)
-		}
-		return fallback
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	s.ensureSettingsLoaded()
+	if value, ok := s.settingsData[key]; ok {
+		return value
 	}
-	return value
+	return fallback
 }
 
 func (s *Store) SetSetting(key, value string) error {
-	_, err := s.db.Exec("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, value)
-	return err
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	s.ensureSettingsLoaded()
+	if old, ok := s.settingsData[key]; ok && old == value {
+		return nil // 值未变化不写盘
+	}
+	s.settingsData[key] = value
+	return s.writeSettingsFile()
 }
 
 func (s *Store) ListSettings() (map[string]string, error) {
-	rows, err := s.db.Query("SELECT key, value FROM settings")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[string]string{}
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return nil, err
-		}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	s.ensureSettingsLoaded()
+	out := make(map[string]string, len(s.settingsData))
+	for k, v := range s.settingsData {
 		out[k] = v
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // ApplyReview stores manual corrections and updates the visible label columns.
@@ -363,11 +494,9 @@ func (s *Store) SetManagedGenre(path string, values []string) error {
 }
 
 func (s *Store) FindTrackByAudioHash(hash string) (Track, error) {
-	return s.scanTrack(s.db.QueryRow(trackSelect+" WHERE audio_hash=?", hash))
-}
-
-func (s *Store) FindTrackByMD5(md5 string) (Track, error) {
-	return s.scanTrack(s.db.QueryRow(trackSelect+" WHERE md5=?", md5))
+	// 唯一索引下最多一行；ORDER BY 只作为旧库尚未完成迁移时的确定性兜底。
+	return s.scanTrack(s.db.QueryRow(trackSelect+
+		" WHERE audio_hash=? ORDER BY COALESCE(created_at,0) ASC, file_id ASC LIMIT 1", hash))
 }
 
 func (s *Store) FindTrackByFileID(fileID string) (Track, error) {
@@ -688,6 +817,54 @@ func (s *Store) DeleteTrack(fileID string) ([]string, error) {
 	return paths, tx.Commit()
 }
 
+// ReleaseTrackPath 在 fileID 的某个副本改归属到其它曲目后收尾：已无副本时删除
+// tracks 行及标签备份；仍有副本且 tracks.file_path 正指向被移走的路径时，改指向
+// 剩余副本中最近见过的一条，避免曲目当前位置落在别的内容上。
+func (s *Store) ReleaseTrackPath(fileID, removedPath string) error {
+	if fileID == "" {
+		return nil
+	}
+	var current string
+	err := s.db.QueryRow("SELECT file_path FROM tracks WHERE file_id=?", fileID).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // file_id 已无曲目，无需收尾
+	}
+	if err != nil {
+		return err
+	}
+	var next, nextMD5 string
+	var nextSize, nextMtime int64
+	err = s.db.QueryRow(`SELECT path,COALESCE(file_size,0),COALESCE(mtime,0),COALESCE(md5,'')
+		FROM files WHERE file_id=? ORDER BY COALESCE(seen_at,0) DESC, path ASC LIMIT 1`,
+		fileID).Scan(&next, &nextSize, &nextMtime, &nextMD5)
+	if errors.Is(err, sql.ErrNoRows) {
+		// 最后一个副本已改归属：曲目失去全部路径，连同标签备份一起删除。
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		for _, q := range []string{
+			"DELETE FROM tracks WHERE file_id=?",
+			"DELETE FROM tag_backup WHERE file_id=?",
+		} {
+			if _, err := tx.Exec(q, fileID); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		return err
+	}
+	if current != removedPath || current == next {
+		return nil // 当前路径未被本次移走，或无需变更，避免无意义的写盘
+	}
+	_, err = s.db.Exec(`UPDATE tracks SET file_path=?,file_size=?,mtime=?,md5=? WHERE file_id=?`,
+		next, nextSize, nextMtime, nextMD5, fileID)
+	return err
+}
+
 // FileIDByMD5 resolves a track by its file MD5.
 func (s *Store) FileIDByMD5(md5 string) (string, error) {
 	var id string
@@ -732,11 +909,16 @@ func (s *Store) ListFilesByFileID(fileID string) ([]FileRecord, error) {
 }
 
 // ListAutoStartableTasks 返回空闲时可自动启动的任务 id：
-// 静默期自动暂停的任务，以及已创建但尚未启动（queued）的任务。
+// 静默期自动暂停的任务、已创建但尚未启动（queued）的任务，以及应用重启
+// （含升级）时被标记为 interrupted 的任务——升级前正在运行的任务在重启后
+// 应从断点自动续跑。
 // 手动暂停的任务不在此列，必须由用户显式恢复。
+// 由事件驱动的启动检查（tryStartPending）在触发时查询，无周期轮询。
 func (s *Store) ListAutoStartableTasks() ([]int64, error) {
 	rows, err := s.db.Query(`SELECT id FROM tasks
-		WHERE status='queued' OR (status='paused' AND pause_reason='quiet')
+		WHERE status='queued'
+		   OR (status='paused' AND pause_reason='quiet')
+		   OR (status='paused' AND pause_reason='interrupted')
 		ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -770,7 +952,8 @@ func (s *Store) TaskItemPending(taskID int64, fileID string) (bool, error) {
 // （pause_reason='interrupted'，保留 task_items 断点可续跑）。应用被停止 /
 // 升级重启时正在运行的任务无人落终态，DB 会停留为 running；不恢复的话这些
 // 任务会以「运行中」假象展示在当前任务面板，且结束接口对其返回 409 永远
-// 无法结束。返回受影响的任务数。
+// 无法结束。转为 interrupted 后由启动检查与静默结束定时器等事件触发续跑。
+// 返回受影响的任务数。
 func (s *Store) RecoverInterruptedTasks() (int64, error) {
 	res, err := s.db.Exec(`UPDATE tasks SET status='paused', pause_reason='interrupted', updated_at=?
 		WHERE status='running'`, time.Now().Unix())

@@ -49,6 +49,9 @@ type Scanner struct {
 	verifyWorker *Worker
 	// verifyInFlight 去重正在异步校验的 file_id，避免重复读取文件标签。
 	verifyInFlight sync.Map
+	// verifyFailedAt 记录读标签失败后的冷却窗口（按 fileID 存 verifyCooldown），
+	// 期间不再返回 checking，避免前端每秒重拉形成持续读盘；纯内存，不写盘。
+	verifyFailedAt sync.Map
 	// reviewInFlight 去重正在后台回写的 file_id，避免人工改判保存后重复写标签。
 	reviewInFlight sync.Map
 }
@@ -498,6 +501,7 @@ func (s *Scanner) RunTask(ctx context.Context, taskID int64, isQuiet func() bool
 	_ = s.Store.db.QueryRow("SELECT COALESCE(params,'') FROM tasks WHERE id=?", taskID).Scan(&paramsRaw)
 	var opts ScanOptions
 	_ = json.Unmarshal([]byte(paramsRaw), &opts)
+	taskFailed := 0
 	// 定时任务在任务参数中显式指定是否回写；手动扫描沿用全局设置
 	syncTag := s.SyncTag
 	if opts.SyncTag != nil {
@@ -517,6 +521,20 @@ func (s *Scanner) RunTask(ctx context.Context, taskID int64, isQuiet func() bool
 		}
 		item, err := s.Store.NextTaskItem(taskID)
 		if errors.Is(err, sql.ErrNoRows) {
+			// 数据治理：仅无关键字、无失败项且正常完成的扫描做差集标记（D14）。
+			if taskFailed == 0 && len(opts.Keywords) == 0 {
+				var startedAt int64
+				_ = s.Store.db.QueryRow("SELECT COALESCE(started_at,0) FROM tasks WHERE id=?", taskID).Scan(&startedAt)
+				if startedAt > 0 {
+					paths, qErr := s.Store.ListTaskItemPaths(taskID)
+					if qErr != nil {
+						return qErr
+					}
+					if mErr := s.Store.MarkStalePaths(opts.Dirs, paths, startedAt); mErr != nil {
+						return mErr
+					}
+				}
+			}
 			return s.Store.SetTaskStatus(taskID, "done", "")
 		}
 		if err != nil {
@@ -539,6 +557,7 @@ func (s *Scanner) RunTask(ctx context.Context, taskID int64, isQuiet func() bool
 		if err := s.Store.CompleteTaskItem(taskID, item.Seq, status, done, failed); err != nil {
 			return err
 		}
+		taskFailed += failed
 	}
 }
 
@@ -569,10 +588,21 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 	if mode != "full" {
 		if rec, err := s.Store.GetFile(path); err == nil &&
 			rec.MD5 == md5 && rec.FileSize == stat.Size() && rec.Mtime == stat.ModTime().Unix() && rec.FileID != "" {
-			// 文件未变不会重新识别，但仍需为「已识别、尚未回写」的曲目补写标签；
+			// 文件未变不会重新识别，但仍需修正当前路径，并为「已识别、尚未回写」的曲目补写标签；
 			// 人工改判过的曲目视为已确认，不再受置信度限制。
-			if syncTag {
-				if track, err := s.Store.FindTrackByFileID(rec.FileID); err == nil &&
+			if track, err := s.Store.FindTrackByFileID(rec.FileID); err == nil {
+				if current := s.currentTrackPath(track.FileID, path); current != track.FilePath {
+					track.FilePath = current
+					if current == path {
+						track.FileSize = stat.Size()
+						track.Mtime = stat.ModTime().Unix()
+						track.MD5 = md5
+					}
+					if err := s.Store.UpsertTrack(track); err != nil {
+						log.Printf("task %d#%d refresh track path: %v", item.TaskID, item.Seq, err)
+					}
+				}
+				if syncTag &&
 					(track.TaggedAt == 0 || track.UpdatedAt > track.TaggedAt) &&
 					(track.Uncertain == 0 || track.ManualReview == 1) {
 					if err := s.writeBackTags(path, track, nil); err != nil {
@@ -584,28 +614,6 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 		}
 	}
 
-	// md5 未变且有人工改判：不重新识别，保留人工标记；文件被移动/重命名时仅刷新元数据
-	if track, err := s.Store.FindTrackByMD5(md5); err == nil && track.FileID != "" && track.ManualReview == 1 {
-		if track.FilePath != path || track.FileSize != stat.Size() || track.Mtime != stat.ModTime().Unix() {
-			track.FilePath = path
-			track.FileSize = stat.Size()
-			track.Mtime = stat.ModTime().Unix()
-			// 刷新失败不终止任务，但必须留痕：元数据过期会让下次扫描重复识别
-			if err := s.Store.UpsertTrack(track); err != nil {
-				log.Printf("task %d#%d refresh track: %v", item.TaskID, item.Seq, err)
-			} else if err := s.Store.UpsertFile(path, track.FileID, md5, stat.Size(), stat.ModTime().Unix()); err != nil {
-				log.Printf("task %d#%d refresh file: %v", item.TaskID, item.Seq, err)
-			}
-		}
-		// 改判曲目视为人工已确认，开启回写时补写尚未写入的标签
-		if syncTag && (track.TaggedAt == 0 || track.UpdatedAt > track.TaggedAt) {
-			if err := s.writeBackTags(path, track, nil); err != nil {
-				return 0, 1, err
-			}
-		}
-		return 1, 0, nil
-	}
-
 	audioHash, err := ComputeAudioHashFromFile(s.FFMPEG, path)
 	if err != nil {
 		return 0, 1, err
@@ -615,14 +623,56 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 	}
 
 	fileID := item.FileID
-	if existing, err := s.Store.FindTrackByAudioHash(audioHash); err == nil {
-		fileID = existing.FileID
+	var existing Track
+	hasExisting := false
+	if fileID != "" {
+		if track, err := s.Store.FindTrackByFileID(fileID); err == nil {
+			existing = track
+			hasExisting = true
+		}
+	}
+	// 内容以 audio_hash 为准：路径内容被替换后，旧曲目的摘要与本次不一致，
+	// 改按内容查归属，避免把新内容写回旧曲目而与已有曲目撞 audio_hash 唯一索引。
+	if !hasExisting || existing.AudioHash != audioHash {
+		track, err := s.Store.FindTrackByAudioHash(audioHash)
+		switch {
+		case err == nil:
+			existing = track
+			hasExisting = true
+			fileID = track.FileID
+		case !errors.Is(err, sql.ErrNoRows):
+			return 0, 1, fmt.Errorf("查询 audio_hash 对应曲目失败: %w", err)
+		}
 	}
 	if fileID == "" {
 		fileID, err = NewFileID()
 		if err != nil {
 			return 0, 1, err
 		}
+	}
+
+	// 人工改判且音频内容未变时不重新推理，保留人工标签；仅刷新元数据、路径和必要的回写。
+	if hasExisting && existing.ManualReview == 1 && existing.AudioHash == audioHash {
+		track := existing
+		track.FilePath = s.currentTrackPath(fileID, path)
+		if track.FilePath == path {
+			track.FileSize = stat.Size()
+			track.Mtime = stat.ModTime().Unix()
+			track.MD5 = md5
+		}
+		if err := s.Store.UpsertTrack(track); err != nil {
+			return 0, 1, err
+		}
+		if err := s.Store.UpsertFile(path, fileID, md5, stat.Size(), stat.ModTime().Unix()); err != nil {
+			return 0, 1, err
+		}
+		s.releasePreviousOwner(item.FileID, fileID, path)
+		if syncTag && (track.TaggedAt == 0 || track.UpdatedAt > track.TaggedAt) {
+			if err := s.writeBackTags(path, track, nil); err != nil {
+				return 0, 1, err
+			}
+		}
+		return 1, 0, nil
 	}
 
 	resp, err := s.Worker.CallContext(ctx, map[string]any{
@@ -653,10 +703,14 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 		}
 		return &value
 	}
+	currentPath := path
+	if hasExisting && existing.AudioHash == audioHash {
+		currentPath = s.currentTrackPath(fileID, path)
+	}
 	track := Track{
 		FileID:       fileID,
 		AudioHash:    audioHash,
-		FilePath:     path,
+		FilePath:     currentPath,
 		FileSize:     stat.Size(),
 		Mtime:        stat.ModTime().Unix(),
 		MD5:          md5,
@@ -679,6 +733,15 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 		CreatedAt:    time.Now().Unix(),
 		UpdatedAt:    time.Now().Unix(),
 	}
+	if hasExisting && existing.FileID == fileID {
+		if currentPath != path {
+			track.FileSize = existing.FileSize
+			track.Mtime = existing.Mtime
+			track.MD5 = existing.MD5
+		}
+		track.CreatedAt = existing.CreatedAt
+		track.TaggedAt = existing.TaggedAt
+	}
 	if resp.Candidates != nil {
 		if raw, err := jsonMarshal(resp.Candidates); err == nil {
 			track.Candidates = raw
@@ -693,6 +756,7 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 	if err := s.Store.UpsertFile(path, fileID, md5, stat.Size(), stat.ModTime().Unix()); err != nil {
 		return 0, 1, err
 	}
+	s.releasePreviousOwner(item.FileID, fileID, path)
 
 	if syncTag && track.Uncertain == 0 {
 		if err := s.writeBackTags(path, track, nil); err != nil {
@@ -700,6 +764,35 @@ func (s *Scanner) processItem(ctx context.Context, item TaskItem, mode string, s
 		}
 	}
 	return 1, 0, nil
+}
+
+// currentTrackPath 决定命中曲目本次应使用的 tracks.file_path。
+// 旧当前路径仍存在、不是目录且位于音乐目录内时视为多副本，保留旧路径；
+// 否则把当前位置更新为本次扫描到的路径。仅在显式扫描的处理阶段调用。
+func (s *Scanner) currentTrackPath(fileID, path string) string {
+	if fileID == "" {
+		return path
+	}
+	track, err := s.Store.FindTrackByFileID(fileID)
+	if err != nil || track.FilePath == "" || track.FilePath == path {
+		return path
+	}
+	st, err := os.Stat(track.FilePath)
+	if err != nil || st.IsDir() || !s.pathAllowed(track.FilePath) {
+		return path
+	}
+	return track.FilePath
+}
+
+// releasePreviousOwner 在本次路径改归属到另一曲目后，收尾旧曲目：无副本则删除，
+// 当前位置仍指向被移走路径时改指向剩余副本（内容被替换成另一首已存在的音频时出现）。
+func (s *Scanner) releasePreviousOwner(previous, current, path string) {
+	if previous == "" || previous == current {
+		return
+	}
+	if err := s.Store.ReleaseTrackPath(previous, path); err != nil {
+		log.Printf("cleanup track %s after path reassigned: %v", previous, err)
+	}
 }
 
 // writeBackTags 把分类结果写入音频 Genre 标签，并刷新文件缓存元数据。
@@ -733,16 +826,22 @@ func (s *Scanner) writeBackTags(path string, track Track, otherGenre []string) e
 	track.TaggedAt = time.Now().Unix()
 	track.OtherGenre = resp.OtherGenre
 	if st, err := os.Stat(path); err == nil {
-		track.FileSize = st.Size()
-		track.Mtime = st.ModTime().Unix()
+		size, mtime := st.Size(), st.ModTime().Unix()
+		sum := track.MD5
 		if f, err := os.Open(path); err == nil {
-			if sum, err := ComputeMD5(f); err == nil {
-				track.MD5 = sum
+			if md5sum, err := ComputeMD5(f); err == nil {
+				sum = md5sum
 			}
 			_ = f.Close()
 		}
-		if err := s.Store.UpsertFile(path, track.FileID, track.MD5, track.FileSize, track.Mtime); err != nil {
+		if err := s.Store.UpsertFile(path, track.FileID, sum, size, mtime); err != nil {
 			log.Printf("refresh cache %s: %v", track.FileID, err)
+		}
+		// tracks 的预检字段始终描述 tracks.file_path；写的是另一副本时只刷新 files 行。
+		if path == track.FilePath {
+			track.FileSize = size
+			track.Mtime = mtime
+			track.MD5 = sum
 		}
 	}
 	if err := s.Store.SetManagedGenre(path, resp.ManagedGenre); err != nil {

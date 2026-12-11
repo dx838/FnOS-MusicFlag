@@ -91,6 +91,44 @@ func parseHHMM(s string) (int, error) {
 	return h*60 + m, nil
 }
 
+// NextQuietEnd 在 now 处于静默期时按分钟粒度推算静默期的结束时刻。
+// now 不在静默期内返回 ok=false；规则无效返回错误；24 小时内推算不出
+// 结束点（如全天静默规则）同样返回 ok=false，调用方需自行安排兜底重查。
+func NextQuietEnd(now time.Time, rulesJSON string) (time.Time, bool, error) {
+	trimmed := strings.TrimSpace(rulesJSON)
+	if trimmed == "" || trimmed == "[]" {
+		return time.Time{}, false, nil
+	}
+	var rules []QuietRule
+	if err := json.Unmarshal([]byte(rulesJSON), &rules); err != nil {
+		return time.Time{}, false, fmt.Errorf("解析 quiet_hours 失败: %w", err)
+	}
+	// 先校验全部规则合法，保证后续分钟扫描中的错误可忽略
+	for _, rule := range rules {
+		if _, err := ruleContains(rule, now); err != nil {
+			return time.Time{}, false, err
+		}
+	}
+	quietAt := func(t time.Time) bool {
+		for _, rule := range rules {
+			if hit, _ := ruleContains(rule, t); hit {
+				return true
+			}
+		}
+		return false
+	}
+	if !quietAt(now) {
+		return time.Time{}, false, nil
+	}
+	for i := 1; i <= 24*60; i++ {
+		t := now.Add(time.Duration(i) * time.Minute)
+		if !quietAt(t) {
+			return t, true, nil
+		}
+	}
+	return time.Time{}, false, nil
+}
+
 func containsInt(values []int, target int) bool {
 	for _, v := range values {
 		if v == target {

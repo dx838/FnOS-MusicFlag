@@ -91,11 +91,84 @@ func main() {
 	defer errorLog.Close()
 	errorLogger := log.New(errorLog, "", log.LstdFlags)
 
+	// 先监听、后初始化（配合 GUI规范 §5.8 首屏骨架）：manifest 为 ctl_stop=true
+	// + checkport=true，关闭应用即停进程，重开时 fnOS 要等端口可达才打开窗口。
+	// 若等 OpenDB、启动恢复全部完成才监听，磁盘唤醒与数据库初始化期间窗口只能
+	// 白屏等待，首页骨架屏没有机会出现。进程一起步就监听：静态页面（含骨架屏）
+	// 立即返回；/api 请求阻塞在就绪门上，初始化完成后统一放行，等待期正好被
+	// 前端骨架屏覆盖。
+	ready := make(chan struct{})
+	var lateHandler atomic.Value // /api 就绪后的完整路由（dbHome.wrap(mux)）
+	earlyMux := http.NewServeMux()
+	earlyMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	earlyMux.Handle("/", noStaleStatic(http.FileServer(http.Dir(getenv("MC_WWW", filepath.Join(appDest, "www"))))))
+	earlyRoot := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			<-ready
+			lateHandler.Load().(http.Handler).ServeHTTP(w, r)
+			return
+		}
+		earlyMux.ServeHTTP(w, r)
+	})
+	earlyHandler := http.Handler(earlyRoot)
+	if prefix := getenv("MC_GATEWAY_PREFIX", ""); prefix != "" {
+		earlyHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// /app/MusicFlag（无尾斜杠）经 StripPrefix 会剥成空路径，被 ServeMux 301 到
+			// 站点根（fnOS 桌面），且 301 会被浏览器永久缓存。这里直接返回首页，
+			// 由 index.html 的 <base> 保证相对 API 路径仍落在应用前缀下。
+			if r.URL.Path == prefix {
+				r2 := r.Clone(r.Context())
+				u := *r.URL
+				u.Path = prefix + "/"
+				r2.URL = &u
+				r = r2
+			}
+			http.StripPrefix(prefix, earlyRoot).ServeHTTP(w, r)
+		})
+	}
+	addr := getenv("MC_LISTEN", ":"+getenv("TRIM_SERVICE_PORT", "18080"))
+	srv := &http.Server{Addr: addr, Handler: trimGatewayAuth(earlyHandler), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}
+	// 监听失败经 serveErr 传回主 goroutine 统一处理，不在 goroutine 内 log.Fatal
+	// （os.Exit 会跳过所有 defer）；长连接（SSE/静态资源）靠 IdleTimeout 回收
+	serveErr := make(chan error, 1)
+	server.Go("http-serve", func() {
+		if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+			_ = os.Remove(path)
+			ln, err := net.Listen("unix", path)
+			if err != nil {
+				serveErr <- fmt.Errorf("监听 unix socket %s 失败: %w", path, err)
+				return
+			}
+			log.Printf("server listening on unix %s", path)
+			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+				serveErr <- fmt.Errorf("HTTP 服务异常退出: %w", err)
+				return
+			}
+			return
+		}
+		log.Printf("server listening on %s", addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			serveErr <- fmt.Errorf("监听 %s 失败（端口可能被占用）: %w", addr, err)
+			return
+		}
+	})
+
 	store, err := server.OpenDB(filepath.Join(dataDir, "app.db"))
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer store.Close()
+
+	// 设置持久化在应用配置目录（fnOS TRIM_PKGETC，即 @appconf）下的
+	// settings.json；首次启动自动从旧库 settings 表迁移并删除旧表
+	// （见 settingsfile.go）
+	confDir := getenv("TRIM_PKGETC", dataDir)
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	store.SetSettingsPath(filepath.Join(confDir, "settings.json"))
 
 	pythonBin := getenv("MC_PYTHON", getenv("TRIM_PYTHON", "python3"))
 	worker := server.NewWorker(
@@ -155,8 +228,6 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	server.Go("worker-reaper", func() { worker.StartReaper(ctx.Done()) })
-	server.Go("verify-reaper", func() { verifyWorker.StartReaper(ctx.Done()) })
 
 	// max_task_records 限制保留的已结束任务数量，防止任务日志无限增长
 	pruneTasks := func() {
@@ -190,7 +261,7 @@ func main() {
 	isQuiet := func() bool {
 		quiet, err := server.IsQuietAt(time.Now(), store.GetSetting("quiet_hours", "[]"))
 		if err != nil {
-			// isQuiet 每 5 秒被空闲恢复线程调用一次，配置错误只警告一次避免刷屏
+			// isQuiet 由任务处理（每条目）与启动检查等事件调用，配置错误只警告一次避免刷屏
 			if !quietWarned {
 				log.Printf("quiet_hours 配置错误: %v", err)
 				quietWarned = true
@@ -215,6 +286,11 @@ func main() {
 		paused    bool // 已请求手动暂停，RunTask 在条目间隙检查
 		stopped   bool // 已请求结束，RunTask 退出后置 stopped 状态
 	}{}
+	// tryStartPending 在下方赋值；任务自动启动完全事件驱动（D12 空闲零磁盘）：
+	// 创建任务、任务结束、模型下载/上传完成、设置保存、应用启动（含有限次
+	// 启动重试）都会调用它，静默期由一次性定时器在静默结束时唤醒。无周期轮询。
+	var tryStartPending func()
+	var quietTimer *time.Timer
 	// launchTask 启动指定任务；调用方需持有 taskMu 并确保无任务在运行
 	launchTask := func(taskID int64) {
 		taskCtx, cancel := context.WithCancel(ctx)
@@ -252,6 +328,8 @@ func main() {
 				taskCtl.stopped = false
 				taskMu.Unlock()
 				pruneTasks()
+				// 任务结束事件：队列中若有待跑任务（queued / 静默暂停）则顺势启动
+				tryStartPending()
 			}()
 			taskErr = scanner.RunTask(taskCtx, taskID, isQuiet)
 		})
@@ -260,6 +338,71 @@ func main() {
 		taskMu.Lock()
 		defer taskMu.Unlock()
 		return taskCtl.running && taskCtl.id == taskID && taskCtl.paused
+	}
+
+	// scheduleQuietResume 把「静默结束时刻」变成一次性定时器（D12 空闲零磁盘）：
+	// 静默规则已缓存在内存，结束时刻可精确推算；每次触发都重新推算（设置保存
+	// 等事件也会重算），推算失败（如全天静默规则）按 10 分钟兜底重查。
+	scheduleQuietResume := func() {
+		taskMu.Lock()
+		defer taskMu.Unlock()
+		if quietTimer != nil {
+			quietTimer.Stop()
+			quietTimer = nil
+		}
+		end, ok, err := server.NextQuietEnd(time.Now(), store.GetSetting("quiet_hours", "[]"))
+		if err != nil {
+			log.Printf("推算静默结束时刻失败: %v", err)
+		}
+		delay := 10 * time.Minute
+		if ok {
+			delay = time.Until(end)
+			if delay < time.Second {
+				delay = time.Second
+			}
+		}
+		quietTimer = time.AfterFunc(delay, tryStartPending)
+	}
+	tryStartPending = func() {
+		if ctx.Err() != nil {
+			return
+		}
+		taskMu.Lock()
+		if taskCtl.running || taskCtl.modelBusy || taskCtl.creating {
+			taskMu.Unlock()
+			return
+		}
+		if isQuiet() {
+			taskMu.Unlock()
+			scheduleQuietResume()
+			return
+		}
+		if modelReady() != nil {
+			taskMu.Unlock()
+			return
+		}
+		ids, err := store.ListAutoStartableTasks()
+		if err != nil {
+			taskMu.Unlock()
+			log.Printf("list auto startable tasks: %v", err)
+			return
+		}
+		for _, id := range ids {
+			// 复核状态：任务可能在读取列表后被用户结束或删除；
+			// 与 stop 第二分支（同样持锁检查并落终态）互斥。
+			if st, err := store.TaskStatus(id); err != nil || (st != "queued" && st != "paused") {
+				continue
+			}
+			launchTask(id)
+			break
+		}
+		taskMu.Unlock()
+	}
+	// 启动即触发一次启动检查（覆盖升级重启遗留的 interrupted 任务）；模型未
+	// 就绪时由下载完成/上传事件或有限次启动重试兜底，此后无任何周期检查。
+	tryStartPending()
+	for _, d := range []time.Duration{30 * time.Second, 3 * time.Minute} {
+		time.AfterFunc(d, tryStartPending)
 	}
 
 	// 首次安装或模型缺失时自动从内置下载源获取；已安装则只核对摘要，不重复下载。
@@ -289,104 +432,72 @@ func main() {
 		if updated {
 			scanner.ModelsDir = modelManager.ActiveDir()
 			log.Printf("模型自动下载并安装完成")
+			// 模型就绪事件：等待中的 queued / interrupted 任务可以启动了
+			tryStartPending()
 		}
 	})
 
-	server.Go("idle-recovery", func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if isQuiet() {
-					continue
-				}
-				if modelReady() != nil {
-					continue
-				}
-				ids, err := store.ListAutoStartableTasks()
-				if err != nil {
-					log.Printf("list paused tasks: %v", err)
-					continue
-				}
-				for _, id := range ids {
-					taskMu.Lock()
-					if taskCtl.running || taskCtl.modelBusy {
-						taskMu.Unlock()
-						break
-					}
-					// 复核状态：任务可能在读取列表后被用户结束或删除；
-					// 与 stop 第二分支（同样持锁检查并落终态）互斥。
-					if st, err := store.TaskStatus(id); err != nil || (st != "queued" && st != "paused") {
-						taskMu.Unlock()
-						continue
-					}
-					launchTask(id)
-					taskMu.Unlock()
-				}
-			}
-		}
-	})
-
-	// 定时任务：按设置页保存的 scheduled_scan 自动创建扫描任务。
-	// 配置变更时重新计算下次触发时间（不补跑历史时刻）；到点若已有任务在运行，
-	// 保持待执行状态，等当前任务结束后再创建。
+	// 定时扫描：按设置页保存的 scheduled_scan 自动创建扫描任务（事件驱动，D12）。
+	// 下次触发时刻由 NextRun 精确推算后设一次性定时器；设置保存时通过
+	// scanCfgDirty 唤醒重新推算（不补跑历史时刻）。到点若已有任务运行，每 30 秒
+	// 重试直至空闲——该窗口内本就有任务在跑，不引入待机磁盘动作。
 	// 同一天命中多条规则（如每月 0 与 1、每周 1 与 -6）也只创建一个任务：
 	// NextRun 每次只返回一个触发时间，创建后再计算下一次。
+	scanCfgDirty := make(chan struct{}, 1)
+	notifyScanConfig := func() {
+		select {
+		case scanCfgDirty <- struct{}{}:
+		default:
+		}
+	}
 	server.Go("scheduled-scan", func() {
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		var appliedRaw string
-		var nextRun time.Time
-		applied, busyLogged := false, false
 		for {
+			// 1) 计算下次触发时刻；未启用/配置非法时等待配置事件
+			spec, err := server.ParseScheduledScan(store.GetSetting("scheduled_scan", ""))
+			if err != nil {
+				log.Printf("scheduled scan: %v", err)
+			}
+			var nextRun time.Time
+			if err == nil && spec.Enabled {
+				if next, ok := spec.NextRun(time.Now()); ok {
+					nextRun = next
+				}
+			}
+			if nextRun.IsZero() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-scanCfgDirty:
+				}
+				continue
+			}
+			// 2) 等到触发时刻或配置变化
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
-				raw := store.GetSetting("scheduled_scan", "")
-				if !applied || raw != appliedRaw {
-					applied, appliedRaw, busyLogged = true, raw, false
-					nextRun = time.Time{}
-					spec, err := server.ParseScheduledScan(raw)
-					if err != nil {
-						log.Printf("scheduled scan: %v", err)
-						continue
-					}
-					if spec.Enabled {
-						if next, ok := spec.NextRun(now); ok {
-							nextRun = next
-						}
-					}
-					continue
-				}
-				if nextRun.IsZero() || now.Before(nextRun) {
-					continue
-				}
-				spec, err := server.ParseScheduledScan(raw)
-				if err != nil {
-					log.Printf("scheduled scan: %v", err)
-					nextRun = time.Time{}
-					continue
-				}
+			case <-scanCfgDirty:
+				continue
+			case <-time.After(time.Until(nextRun)):
+			}
+			// 3) 到点：创建任务；任务运行中则每 30 秒重试，配置变更则放弃本次
+		createLoop:
+			for {
 				if err := modelReady(); err != nil {
 					log.Printf("scheduled scan: %v", err)
-					nextRun = time.Time{}
-					if next, ok := spec.NextRun(now); ok {
-						nextRun = next
-					}
-					continue
+					break
 				}
 				taskMu.Lock()
 				if taskCtl.running || taskCtl.modelBusy || taskCtl.creating {
 					taskMu.Unlock()
-					if !busyLogged {
-						log.Printf("scheduled scan: 任务运行中，顺延 %s", nextRun.Format("01-02 15:04"))
-						busyLogged = true
+					log.Printf("scheduled scan: 任务运行中，顺延 %s", nextRun.Format("01-02 15:04"))
+					select {
+					case <-ctx.Done():
+						return
+					case <-scanCfgDirty:
+						break createLoop
+					case <-time.After(30 * time.Second):
+						continue
 					}
-					continue
 				}
 				// 目录遍历可能耗时较长（大曲库），放到锁外执行，避免阻塞
 				// 需要 taskMu 的暂停 / 结束等接口；创建期间用 creating 标记防重入。
@@ -399,22 +510,17 @@ func main() {
 				taskMu.Lock()
 				taskCtl.creating = false
 				// 遍历期间可能有任务借隙启动：新任务保持 queued，
-				// 由空闲恢复线程在任务结束后自动启动。
+				// 由任务结束等事件触发自动启动。
 				if err == nil && !taskCtl.running && !taskCtl.modelBusy {
 					launchTask(taskID)
 				}
 				taskMu.Unlock()
-				busyLogged = false
 				if err != nil {
 					log.Printf("scheduled scan: %v", err)
 				} else {
 					log.Printf("scheduled scan: 已创建任务 %d", taskID)
 				}
-				if next, ok := spec.NextRun(now); ok {
-					nextRun = next
-				} else {
-					nextRun = time.Time{}
-				}
+				break
 			}
 		}
 	})
@@ -423,6 +529,8 @@ func main() {
 	// 令牌、突发容量 3，超限返回 429。单用户 NAS 应用按动作全局限流即可，
 	// 作为前端按钮锁与确认弹窗之外误操作的最后防线。
 	apiLimiter := newRateLimiter()
+	// dbHome 为数据库休眠判定与首页快照缓存（GUI规范 §6.2 v1.99、项目计划 D12）
+	dbHome := newDBHomeCache()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -476,7 +584,7 @@ func main() {
 				tracks[i].DisplayFilePath = display[tracks[i].FilePath]
 			}
 		}
-		writeJSON(w, tracks, err)
+		dbHome.writeCached(w, "/api/tracks", tracks, err)
 	})
 	// 曲目页主列表按需分页（GUI规范.md §6.3 v1.82）：只返回条件匹配后的当前页
 	// 记录及对应副本，条件口径与 /api/tracks/search 一致；总数由独立接口统计。
@@ -667,9 +775,237 @@ func main() {
 		}
 		writeJSON(w, files, err)
 	})
+	// 数据治理（D14）：只列已标记的疑似失效记录，不参与分档轮询。
+	mux.HandleFunc("/api/stale/files", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
+			return
+		}
+		files, err := store.ListStaleFiles()
+		if err == nil {
+			// 仅在列表请求时按音乐目录白名单探测残留，不做后台轮询。
+			server.FillStaleResidual(files, scanner.MusicDirs)
+			paths := make([]string, 0, len(files))
+			for _, f := range files {
+				paths = append(paths, f.Path)
+			}
+			display := sem.Display(paths)
+			for i := range files {
+				files[i].DisplayPath = display[files[i].Path]
+			}
+		}
+		writeJSON(w, files, err)
+	})
+	// 保留疑似失效记录：只清标记，不触碰磁盘。
+	mux.HandleFunc("/api/stale/keep", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+			return
+		}
+		if !apiLimiter.allow("stale-keep") {
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+			return
+		}
+		var req struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		path := filepath.Clean(strings.TrimSpace(req.Path))
+		if !audioPathAllowed(path, scanner.MusicDirs) {
+			writeJSON(w, nil, server.ErrUser(http.StatusForbidden, "路径不在音乐目录内，拒绝保留: %s", path))
+			return
+		}
+		if err := store.KeepStaleFile(path); err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true}, nil)
+	})
+	// 仅移除数据库记录：不删除磁盘文件；与运行中任务互斥。
+	mux.HandleFunc("/api/stale/forget", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+			return
+		}
+		if !apiLimiter.allow("stale-forget") {
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+			return
+		}
+		var req struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		path := filepath.Clean(strings.TrimSpace(req.Path))
+		if !audioPathAllowed(path, scanner.MusicDirs) {
+			writeJSON(w, nil, server.ErrUser(http.StatusForbidden, "路径不在音乐目录内，拒绝移除记录: %s", path))
+			return
+		}
+		rec, err := store.GetFile(path)
+		if errors.Is(err, sql.ErrNoRows) {
+			failJSON(w, http.StatusNotFound, "file record not found")
+			return
+		}
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		taskMu.Lock()
+		runningID := taskCtl.id
+		running := taskCtl.running
+		taskMu.Unlock()
+		if running {
+			pending, err := store.TaskItemPending(runningID, rec.FileID)
+			if err != nil {
+				writeJSON(w, nil, err)
+				return
+			}
+			if pending {
+				failJSON(w, http.StatusConflict, "该曲目正在被扫描任务处理，请等待任务完成或结束后再移除记录")
+				return
+			}
+		}
+		if err := store.ForgetStaleFile(path); err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true}, nil)
+	})
+	// 批量移除数据库记录：只做安全动作，不删除磁盘文件；与运行中任务互斥。
+	mux.HandleFunc("/api/stale/forget-batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+			return
+		}
+		if !apiLimiter.allow("stale-forget") {
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+			return
+		}
+		var req struct {
+			Paths []string `json:"paths"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if len(req.Paths) == 0 {
+			failJSON(w, http.StatusBadRequest, "请选择要移除的记录")
+			return
+		}
+		if len(req.Paths) > 200 {
+			failJSON(w, http.StatusBadRequest, "一次最多移除 200 条记录")
+			return
+		}
+		seen := make(map[string]bool, len(req.Paths))
+		recs := make([]server.FileRecord, 0, len(req.Paths))
+		for _, raw := range req.Paths {
+			path := filepath.Clean(strings.TrimSpace(raw))
+			if seen[path] {
+				continue
+			}
+			seen[path] = true
+			if !audioPathAllowed(path, scanner.MusicDirs) {
+				writeJSON(w, nil, server.ErrUser(http.StatusForbidden, "路径不在音乐目录内，拒绝移除记录: %s", path))
+				return
+			}
+			rec, err := store.GetFile(path)
+			if errors.Is(err, sql.ErrNoRows) {
+				failJSON(w, http.StatusNotFound, "记录不存在，请刷新列表后重试: "+path)
+				return
+			}
+			if err != nil {
+				writeJSON(w, nil, err)
+				return
+			}
+			recs = append(recs, rec)
+		}
+		taskMu.Lock()
+		runningID := taskCtl.id
+		running := taskCtl.running
+		taskMu.Unlock()
+		if running {
+			for _, rec := range recs {
+				pending, err := store.TaskItemPending(runningID, rec.FileID)
+				if err != nil {
+					writeJSON(w, nil, err)
+					return
+				}
+				if pending {
+					failJSON(w, http.StatusConflict, "曲目正在被扫描任务处理，请等待任务完成后重试: "+rec.Path)
+					return
+				}
+			}
+		}
+		for _, rec := range recs {
+			if err := store.ForgetStaleFile(rec.Path); err != nil {
+				writeJSON(w, nil, err)
+				return
+			}
+		}
+		writeJSON(w, map[string]any{"ok": true, "removed": len(recs)}, nil)
+	})
+	// 按位置清理：只清当前副本的同名歌词 / 封面、空目录与数据库记录，
+	// 其它副本与曲目保留；音频重新出现时拒绝，避免误删。
+	mux.HandleFunc("/api/stale/clean", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+			return
+		}
+		if !apiLimiter.allow("stale-clean") {
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+			return
+		}
+		var req struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			failJSON(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		path := filepath.Clean(strings.TrimSpace(req.Path))
+		if !audioPathAllowed(path, scanner.MusicDirs) {
+			writeJSON(w, nil, server.ErrUser(http.StatusForbidden, "路径不在音乐目录内，拒绝清理: %s", path))
+			return
+		}
+		rec, err := store.GetFile(path)
+		if errors.Is(err, sql.ErrNoRows) {
+			failJSON(w, http.StatusNotFound, "file record not found")
+			return
+		}
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		taskMu.Lock()
+		runningID := taskCtl.id
+		running := taskCtl.running
+		taskMu.Unlock()
+		if running {
+			pending, err := store.TaskItemPending(runningID, rec.FileID)
+			if err != nil {
+				writeJSON(w, nil, err)
+				return
+			}
+			if pending {
+				failJSON(w, http.StatusConflict, "该曲目正在被扫描任务处理，请等待任务完成或结束后再清理")
+				return
+			}
+		}
+		removed, err := store.CleanStaleLocation(path, scanner.MusicDirs)
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "removed": removed}, nil)
+	})
 	mux.HandleFunc("/api/tasks", func(w http.ResponseWriter, r *http.Request) {
 		tasks, err := store.ListTasks()
-		writeJSON(w, tasks, err)
+		dbHome.writeCached(w, "/api/tasks", tasks, err)
 	})
 	// 按任务读取 error.log（含轮转历史）中的失败明细，供任务页点击失败数查看
 	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -1010,6 +1346,24 @@ func main() {
 		}
 		failJSON(w, http.StatusNotFound, "audio file not available")
 	})
+	// 双击曲名跳转（GUI规范 §6.3 v1.114）：按需挑出第一个真实存在的副本路径。
+	// 仅接受 file_id / md5，路径来自数据库记录，不接受客户端传入 path。
+	mux.HandleFunc("/api/track/jump-path", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
+			return
+		}
+		fileID, err := resolveTrackID(r.URL.Query().Get("file_id"), r.URL.Query().Get("md5"))
+		if errors.Is(err, sql.ErrNoRows) {
+			failJSON(w, http.StatusNotFound, "track not found")
+			return
+		}
+		if err != nil {
+			writeJSON(w, nil, err)
+			return
+		}
+		writeJSON(w, map[string]any{"path": store.ExistingAudioPath(fileID)}, nil)
+	})
 	mux.HandleFunc("/api/models/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			failJSON(w, http.StatusMethodNotAllowed, "仅支持 GET 请求")
@@ -1047,6 +1401,8 @@ func main() {
 			scanner.ModelsDir = modelManager.ActiveDir()
 			// Python 会缓存已加载模型，关闭旧进程后下次识别才使用新文件。
 			_ = worker.Shutdown()
+			// 模型就绪事件：等待中的 queued / interrupted 任务可以启动了
+			tryStartPending()
 		}
 		writeJSON(w, map[string]any{"updated": updated, "status": modelManager.Status()}, nil)
 	})
@@ -1079,6 +1435,8 @@ func main() {
 		if updated {
 			scanner.ModelsDir = modelManager.ActiveDir()
 			_ = worker.Shutdown()
+			// 模型就绪事件：等待中的 queued / interrupted 任务可以启动了
+			tryStartPending()
 		}
 		writeJSON(w, map[string]any{"updated": updated, "status": modelManager.Status()}, nil)
 	})
@@ -1148,6 +1506,12 @@ func main() {
 			scanner.MusicDirs = musicDirs(store, appDest, dataDir)
 			scanner.SyncTag = store.GetSetting("sync_genre_tag", "false") == "true"
 			scanner.MaxDepth = server.ParseScanMaxDepth(store.GetSetting("scan_max_depth", "6"))
+			// 设置保存事件：静默规则可能变化，重算静默结束定时器并尝试启动待跑任务
+			if _, ok := values["scheduled_scan"]; ok {
+				// 定时扫描配置变更：唤醒定时线程重新推算触发时刻
+				notifyScanConfig()
+			}
+			tryStartPending()
 		}
 		settings, err := store.ListSettings()
 		if err == nil {
@@ -1164,6 +1528,20 @@ func main() {
 			}
 		}
 		writeJSON(w, settings, err)
+	})
+	// 设置页解锁时前端请求一次备份：md5 与最近有效备份一致则跳过，
+	// 只保留两个有效备份供手动回退（见 settingsfile.go）
+	mux.HandleFunc("/api/settings/backup", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			failJSON(w, http.StatusMethodNotAllowed, "仅支持 POST 请求")
+			return
+		}
+		if !apiLimiter.allow("settings") {
+			failJSON(w, http.StatusTooManyRequests, "操作过于频繁，请稍后再试")
+			return
+		}
+		backed, err := store.BackupSettingsFile()
+		writeJSON(w, map[string]any{"backed_up": backed}, err)
 	})
 	mux.HandleFunc("/api/scan", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -1198,7 +1576,7 @@ func main() {
 		taskMu.Lock()
 		taskCtl.creating = false
 		// 遍历期间可能有任务借隙启动（如定时任务）：新任务保持 queued，
-		// 由空闲恢复线程在任务结束后自动启动。
+		// 由任务结束等事件触发自动启动。
 		if err == nil && !taskCtl.running && !taskCtl.modelBusy {
 			launchTask(taskID)
 		}
@@ -1272,53 +1650,11 @@ func main() {
 		scanner.WriteBackReviewedAsync(fileID, req.OtherGenre)
 		writeJSON(w, map[string]any{"ok": true, "tag_pending": true}, nil)
 	})
-	staticDir := getenv("MC_WWW", filepath.Join(appDest, "www"))
-	mux.Handle("/", noStaleStatic(http.FileServer(http.Dir(staticDir))))
-
-	addr := getenv("MC_LISTEN", ":"+getenv("TRIM_SERVICE_PORT", "18080"))
-	handler := http.Handler(mux)
-	if prefix := getenv("MC_GATEWAY_PREFIX", ""); prefix != "" {
-		stripped := http.StripPrefix(prefix, mux)
-		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// /app/MusicFlag（无尾斜杠）经 StripPrefix 会剥成空路径，被 ServeMux 301 到
-			// 站点根（fnOS 桌面），且 301 会被浏览器永久缓存。这里直接返回首页，
-			// 由 index.html 的 <base> 保证相对 API 路径仍落在应用前缀下。
-			if r.URL.Path == prefix {
-				r2 := r.Clone(r.Context())
-				u := *r.URL
-				u.Path = prefix + "/"
-				r2.URL = &u
-				stripped.ServeHTTP(w, r2)
-				return
-			}
-			stripped.ServeHTTP(w, r)
-		})
-	}
-	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 120 * time.Second}
-	// 监听失败经 serveErr 传回主 goroutine 统一处理，不在 goroutine 内 log.Fatal
-	// （os.Exit 会跳过所有 defer）；长连接（SSE/静态资源）靠 IdleTimeout 回收
-	serveErr := make(chan error, 1)
-	server.Go("http-serve", func() {
-		if path, ok := strings.CutPrefix(addr, "unix:"); ok {
-			_ = os.Remove(path)
-			ln, err := net.Listen("unix", path)
-			if err != nil {
-				serveErr <- fmt.Errorf("监听 unix socket %s 失败: %w", path, err)
-				return
-			}
-			log.Printf("server listening on unix %s", path)
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				serveErr <- fmt.Errorf("HTTP 服务异常退出: %w", err)
-				return
-			}
-			return
-		}
-		log.Printf("server listening on %s", addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			serveErr <- fmt.Errorf("监听 %s 失败（端口可能被占用）: %w", addr, err)
-			return
-		}
-	})
+	// 初始化完成：全部 /api 路由已注册，放行就绪门（见 main 顶部「先监听、
+	// 后初始化」）。Store 先于 close 执行，gated handler 收到 close 即可见。
+	// 静态资源由早期 mux（earlyMux）全程服务，不再在此注册「/」。
+	lateHandler.Store(dbHome.wrap(mux))
+	close(ready)
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
@@ -1490,6 +1826,102 @@ func failJSON(w http.ResponseWriter, status int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
+// dbHomeCache 管理数据库空闲休眠判定与首页只读数据快照。
+// 连接句柄的空闲断开由连接池完成（db.go SetConnMaxIdleTime，10 分钟对齐
+// Worker 空闲超时）；这里补充上层行为：距上次数据库访问超过 dbIdleAfter
+// 判定为休眠，此时首页轮询的只读接口直接回内存快照，不触碰数据库、不唤醒
+// 磁盘；其余 /api 请求视为用户动作，刷新计时（访问数据库即恢复连接）。
+const dbIdleAfter = 10 * time.Minute
+
+// maxSnapshotBytes 为首页快照上限：超限不缓存，休眠期首页显示 '-'，
+// 避免大曲库下无上限的内存缓存。
+const maxSnapshotBytes = 8 << 20
+
+type dbHomeCache struct {
+	mu        sync.Mutex
+	snap      map[string][]byte // 首页只读接口 -> 最近一次成功响应的 JSON
+	lastTouch atomic.Int64      // 最近一次数据库访问时间（unixNano）
+}
+
+func newDBHomeCache() *dbHomeCache {
+	d := &dbHomeCache{snap: map[string][]byte{}}
+	d.lastTouch.Store(time.Now().UnixNano()) // 启动即视为在线，首个请求走实时数据
+	return d
+}
+
+func (d *dbHomeCache) touch() { d.lastTouch.Store(time.Now().UnixNano()) }
+
+func (d *dbHomeCache) closed() bool {
+	return time.Since(time.Unix(0, d.lastTouch.Load())) > dbIdleAfter
+}
+
+// remember 缓存首页只读接口的成功响应；超出上限不缓存，休眠期回空数据。
+func (d *dbHomeCache) remember(path string, body []byte) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(body) > maxSnapshotBytes {
+		delete(d.snap, path)
+		return
+	}
+	d.snap[path] = body
+}
+
+// writeCached 成功时把响应体快照进缓存再输出（单次 marshal）；失败路径与 writeJSON 一致。
+func (d *dbHomeCache) writeCached(w http.ResponseWriter, path string, value any, err error) {
+	if err == nil {
+		if body, mErr := json.Marshal(value); mErr == nil {
+			d.remember(path, body)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+			return
+		}
+	}
+	writeJSON(w, value, err)
+}
+
+// wrap 包装全部路由：仅 /api 参与休眠判定。休眠期间首页轮询的只读 GET 直接
+// 回快照（无快照回空数据）并带 X-DB-State: closed 响应头，前端据此切换休眠
+// 态；带 force=1 或其它接口照常触达数据库并刷新计时。GET /api/settings 与
+// /api/models/status 只读内存 / 文件系统，不刷新计时，避免页面开着就阻止
+// 数据库空闲断开。
+func (d *dbHomeCache) wrap(next http.Handler) http.Handler {
+	empty := map[string]string{
+		"/api/tracks": "[]", "/api/files": "[]", "/api/tasks": "[]", "/api/tasks/current": "{}",
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		if !strings.HasPrefix(path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		force := r.URL.Query().Get("force") == "1"
+		if _, home := empty[path]; home && !force && d.closed() {
+			d.mu.Lock()
+			body, has := d.snap[path]
+			d.mu.Unlock()
+			if !has {
+				body = []byte(empty[path])
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-DB-State", "closed")
+			_, _ = w.Write(body)
+			return
+		}
+		touch := !(r.Method == http.MethodGet && (path == "/api/settings" || path == "/api/models/status"))
+		if touch {
+			d.touch()
+		}
+		// 免计时接口不触碰数据库，如实回报当前休眠状态：页面启动先拉设置，
+		// 若回 open 会覆盖休眠标记，导致首页首拉绕过快照直接唤醒数据库。
+		state := "open"
+		if !touch && d.closed() {
+			state = "closed"
+		}
+		w.Header().Set("X-DB-State", state)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // noStaleStatic 给 www 静态文件统一加 Cache-Control: no-cache（GUI规范 v1.81）：
 // 可缓存但每次使用前必须向服务端重新验证，http.FileServer 自带 Last-Modified
 // 条件请求，未变更返回 304、变更立即取新，避免升级后 index.html 与 css/js
@@ -1498,6 +1930,37 @@ func noStaleStatic(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		next.ServeHTTP(w, r)
+	})
+}
+
+// trimGatewayAuth 显式拒绝未经 fnOS 统一网关的访问：网关校验 NAS 登录会话后
+// 才把请求转发到 app.sock，并注入可信身份头 X-Trim-Userid / X-Trim-Username，
+// 缺少这两者即视为绕过网关的裸 socket 访问，返回 403。/healthz 是进程存活
+// 探针，不涉及用户数据，放行。本地调试（不走网关直连服务）设
+// MC_GATEWAY_AUTH=off 关闭校验；缺省开启。
+func trimGatewayAuth(next http.Handler) http.Handler {
+	switch strings.ToLower(getenv("MC_GATEWAY_AUTH", "on")) {
+	case "off", "0", "false", "no":
+		return next
+	}
+	rejected := new(atomic.Bool)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" ||
+			strings.TrimSpace(r.Header.Get("X-Trim-Userid")) != "" ||
+			strings.TrimSpace(r.Header.Get("X-Trim-Username")) != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if rejected.CompareAndSwap(false, true) {
+			log.Printf("拒绝未经 fnOS 网关的访问（缺少 X-Trim-* 身份头）: %s %s", r.Method, r.URL.Path)
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":"forbidden: 本应用仅允许经 fnOS 桌面网关访问"}`)
+			return
+		}
+		http.Error(w, "403 Forbidden：本应用仅允许经 fnOS 桌面网关访问", http.StatusForbidden)
 	})
 }
 
