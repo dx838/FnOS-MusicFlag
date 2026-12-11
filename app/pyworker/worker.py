@@ -762,7 +762,9 @@ def main():
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(sock_path)
     server.listen(1)
-    server.settimeout(1.0)
+    # accept 阻塞等待连接，最长等到空闲超时：空闲期间零唤醒（无 1 秒轮询），
+    # 超时醒来即检查空闲并退出；新连接到达时 accept 立即返回，不影响响应。
+    server.settimeout(max(1.0, float(idle_timeout)))
     last_used = time.monotonic()
     log(f"worker ready: {sock_path}")
     try:
