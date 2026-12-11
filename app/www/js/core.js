@@ -92,7 +92,9 @@ export async function errText(r) {
   return t;
 }
 export async function getJSON(url) {
-  const r = await fetch(url); if (!r.ok) throw new Error(await errText(r)); return r.json();
+  const r = await fetch(url); if (!r.ok) throw new Error(await errText(r));
+  const st = r.headers.get('X-DB-State'); if (st) window.__dbState = st; // 数据库休眠态标记（GUI规范 §6.2 v1.99）
+  return r.json();
 }
 export async function postJSON(url, body) {
   const r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});

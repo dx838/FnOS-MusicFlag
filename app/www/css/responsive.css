@@ -21,5 +21,14 @@
   .row > div { flex:none; min-width:0; }
   /* 回写 Genre 门槛行窄屏改为标签在上、输入在下，与周边表单行格式一致（v1.93） */
   #thresholdWrap { flex-direction:column; align-items:stretch !important; }
+  /* 曲目表窄屏（v1.103）：最小宽度 920→660px 缩短横向滚动；「置信度」列整列隐藏（触屏无悬停明细，
+     待复核信息已由状态列承担，空态行 colspan=6 不受影响）；路径行动态宽度 fitPathWidth 按实测表宽自动适配 */
+  .tracks-tbl { min-width:660px; }
+  .tracks-tbl th:nth-child(4), .tracks-tbl td:nth-child(4) { display:none; }
+  /* 操作列窄屏保持文字、扩大触控热区（v1.103）：按钮放大到 34px 高 / 12.5px 字 / 内边距略增降低误触，
+     单元格左右内边距收窄至 6px 补偿列宽 */
+  .tracks-tbl th:nth-child(6) { padding-left:6px; padding-right:6px; }
+  .tracks-tbl td.actions { padding-left:6px; padding-right:6px; }
+  .tracks-tbl .actions button { height:34px; padding:0 12px; font-size:12.5px; }
 }
 @media (max-width:559px) { .cards { grid-template-columns:1fr; } .dist-grid { grid-template-columns:1fr; } }

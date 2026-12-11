@@ -197,6 +197,21 @@
       <div class="table-wrap"><table class="tbl tasks-tbl"><thead><tr><th>ID</th><th>类型</th><th>状态</th><th>进度</th><th>失败</th><th>更新时间</th><th>操作</th></tr></thead>
       <tbody id="tasks"></tbody></table></div>
     </section>
+    <section class="panel">
+      <div class="panel-head">
+        <span class="p-ic ic-neutral"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.5 21 20H3z"/><path d="M12 10v4.5"/><path d="M12 17.2h.01"/></svg></span>
+        <div class="panel-title"><h2>疑似失效记录</h2><p>仅标记，不自动删除；连续两次完整扫描未命中才会标记，文件恢复后自动清除。</p></div>
+        <span class="panel-meta" id="governanceMeta"></span>
+        <button id="staleBatchBtn" class="secondary gov-batch" disabled title="仅移除数据库记录，不删除磁盘文件">批量移除记录</button>
+        <button id="staleRefreshBtn" class="icon-btn" aria-label="刷新疑似失效记录"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 12a8.5 8.5 0 1 1-2.6-6.1"/><path d="M20.5 3.8v3.4h-3.4"/></svg></button>
+      </div>
+      <div class="table-wrap"><table class="tbl gov-tbl"><thead><tr>
+        <th class="gov-check"><input type="checkbox" id="staleSelectAll" aria-label="全选当前疑似失效记录"></th>
+        <th>路径</th><th>曲目</th><th>残留</th><th>标记时间</th><th>未命中</th><th>副本</th><th>操作</th>
+      </tr></thead><tbody id="staleRows">
+        <tr><td colspan="8" class="muted">加载中…</td></tr>
+      </tbody></table></div>
+    </section>
   </section>
 
   <!-- 设置 -->
@@ -460,8 +475,8 @@ function showPage(name) {
       renderLock();
     }
   }
-  // 切回曲目页时立即校验当前页的真实标签状态
-  if (name === 'tracks') verifyCurrentPage();
+  // 切回曲目页时立即校验当前页的真实标签状态；重算路径行与标签 chip 宽度（表格在隐藏期渲染时未能测量）
+  if (name === 'tracks') { verifyCurrentPage(); fitTagChips(); fitPathWidth(); }
   // 进入设置页时重新加载，把访问权限中新授权的目录并入音乐目录（有未保存修改时跳过，避免覆盖）
   if (name === 'settings' && !savebarEl.classList.contains('dirty')) {
     loadSettings().catch(e => toast(e.message, 'error'));
@@ -476,8 +491,170 @@ function showPage(name) {
       renderSettingsLock();
     }
   }
+  // 数据治理区块随任务页按需拉取，不参与分档轮询（GUI规范 §6.7 v1.112）
+  if (name === 'tasks') loadStaleFiles().catch(e => toast(e.message, 'error'));
+  // 数据库休眠时直达曲目 / 任务页为显式动作：强制实时加载，等待数据库连接恢复（GUI规范 §6.2 v1.99）
+  if ((name === 'tracks' || name === 'tasks') && window.__dbState === 'closed') {
+    loadData(true).catch(e => toast(e.message, 'error'));
+  }
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => showPage(b.dataset.page));
+
+/* ===== 数据治理（v1.111，§6.7；v1.115 批量、路径跳转与按位置清理） ===== */
+let staleRows = [], staleLoading = false, staleSel = new Set();
+function fmtStaleTime(sec) {
+  const n = Number(sec || 0);
+  if (!n) return '-';
+  const d = new Date(n * 1000);
+  return Number.isNaN(d.getTime()) ? '-' : d.toLocaleString('zh-CN', {hour12:false});
+}
+function syncStaleSelUI() {
+  const btn = document.getElementById('staleBatchBtn');
+  const all = document.getElementById('staleSelectAll');
+  const total = staleRows.length;
+  const n = staleRows.filter(f => staleSel.has(f.path)).length;
+  if (btn) {
+    btn.disabled = n === 0;
+    btn.textContent = n ? `批量移除记录（${n}）` : '批量移除记录';
+  }
+  if (all) {
+    all.checked = total > 0 && n === total;
+    all.indeterminate = n > 0 && n < total;
+    all.disabled = total === 0;
+  }
+}
+function renderStaleRows() {
+  const tbody = document.getElementById('staleRows');
+  if (!tbody) return;
+  const meta = document.getElementById('governanceMeta');
+  if (meta) meta.textContent = staleRows.length ? `共 ${staleRows.length} 条` : '';
+  if (!staleRows.length) {
+    tbody.innerHTML = '<tr><td colspan="8" class="muted">暂无疑似失效记录</td></tr>';
+    syncStaleSelUI();
+    return;
+  }
+  tbody.innerHTML = staleRows.map(f => {
+    const p = esc(f.display_path || f.path);
+    const name = esc(baseName(f.path));
+    const residual = f.residual || 'none';
+    const residualLabel = residual === 'sidecars' ? '封面/歌词' : residual === 'dir' ? '空目录' : '仅数据库';
+    const residualTip = residual === 'none'
+      ? '音频与同名歌词/封面、空目录均不存在'
+      : (f.residual_paths || []).map(x => baseName(x)).join('、');
+    const lastCopy = Number(f.copy_count || 0) <= 1;
+    const cleanBlocked = residual === 'none' || (lastCopy && Number(f.manual_review || 0) === 1);
+    const cleanTip = residual === 'none'
+      ? '仅数据库记录，请使用「仅移除记录」'
+      : cleanBlocked ? '人工复核曲目的最后副本请在曲目页确认后删除' : `将清理该位置的：${residualTip}`;
+    const forgetTip = residual === 'none' ? '' : ' title="磁盘残留文件不会被删除"';
+    return `<tr>
+      <td class="gov-check"><input type="checkbox" data-sel-path="${esc(f.path)}"${staleSel.has(f.path) ? ' checked' : ''} aria-label="选择该记录"></td>
+      <td><button type="button" class="path-link" data-open-path="${esc(f.path)}" title="在文件管理器中打开所在文件夹：${p}">${p}</button></td>
+      <td><span class="stale-name">${name}</span><div class="stale-meta">${esc(f.music_type || '-')}</div></td>
+      <td><span class="residual-badge ${residual === 'none' ? 'none' : 'has'}" title="${esc(residualTip)}">${residualLabel}</span></td>
+      <td>${fmtStaleTime(f.stale_at)}</td>
+      <td>${Number(f.miss_streak || 0)}</td>
+      <td>${Number(f.copy_count || 0)}</td>
+      <td><div class="gov-actions">
+        <button type="button" class="btn-ghost" data-act="keep" data-path="${esc(f.path)}">保留</button>
+        <button type="button" class="btn-ghost" data-act="forget" data-path="${esc(f.path)}"${forgetTip}>仅移除记录</button>
+        <button type="button" class="btn-ghost danger" data-act="clean" data-path="${esc(f.path)}" data-residual-tip="${esc(residualTip)}"${cleanBlocked ? ' disabled' : ''} title="${esc(cleanTip)}">清理该位置</button>
+      </div></td>
+    </tr>`;
+  }).join('');
+  syncStaleSelUI();
+}
+async function loadStaleFiles() {
+  if (staleLoading) return;
+  staleLoading = true;
+  try {
+    staleRows = (await getJSON('api/stale/files')) || [];
+    const keep = new Set(staleRows.map(f => f.path));
+    staleSel = new Set([...staleSel].filter(p => keep.has(p)));
+    renderStaleRows();
+  } finally { staleLoading = false; }
+}
+async function reloadStaleQuietly() {
+  try { await loadStaleFiles(); } catch (e) { toast(e.message, 'error'); }
+}
+async function openStaleLocation(path) {
+  const copyFallback = async msg => {
+    try { await copyText(path); toast(msg + '，已复制实际路径', 'warn'); }
+    catch (err) { toast('复制路径失败，请手动复制', 'error'); }
+  };
+  const trim = await trimPromise;
+  if (!trim) { await copyFallback('不在 fnOS 桌面内，无法打开文件管理器'); return; }
+  try {
+    await trim.openFileManager(dirName(path));
+    toast('已在文件管理器中打开所在文件夹', 'success');
+  } catch (err) {
+    const msg = err && err.message || String(err || '');
+    if (/Host bridge|outside iframe/i.test(msg)) { await copyFallback('不在 fnOS 桌面内，无法打开文件管理器'); return; }
+    await copyFallback('打开文件管理器失败：' + msg);
+  }
+}
+document.getElementById('staleRefreshBtn').addEventListener('click', () => reloadStaleQuietly());
+document.getElementById('staleSelectAll').addEventListener('change', e => {
+  staleSel = new Set(e.target.checked ? staleRows.map(f => f.path) : []);
+  renderStaleRows();
+});
+document.getElementById('staleBatchBtn').addEventListener('click', async () => {
+  const paths = staleRows.filter(f => staleSel.has(f.path)).map(f => f.path);
+  if (!paths.length) return;
+  const ok = await openModal({
+    title: '批量移除记录',
+    body: `将移除 ${paths.length} 条疑似失效记录的数据库记录，不删除磁盘文件；若某条是曲目最后一个副本，将一并清除曲目关联。此操作不可撤销。`,
+    confirmText: '移除记录'
+  });
+  if (!ok) return;
+  const btn = document.getElementById('staleBatchBtn');
+  setBtnLoading(btn, '处理中…');
+  try {
+    const resp = await postJSON('api/stale/forget-batch', {paths});
+    toast(`已移除 ${Number(resp && resp.removed || paths.length)} 条数据库记录`, 'success');
+    paths.forEach(p => staleSel.delete(p));
+  } catch (err) { toast(err.message, 'error'); }
+  finally { clearBtnLoading(btn); syncStaleSelUI(); await reloadStaleQuietly(); }
+});
+document.getElementById('staleRows').addEventListener('change', e => {
+  const cb = e.target.closest('input[data-sel-path]');
+  if (!cb) return;
+  if (cb.checked) staleSel.add(cb.dataset.selPath); else staleSel.delete(cb.dataset.selPath);
+  syncStaleSelUI();
+});
+document.getElementById('staleRows').addEventListener('click', async e => {
+  const openBtn = e.target.closest('button[data-open-path]');
+  if (openBtn) { await openStaleLocation(openBtn.dataset.openPath); return; }
+  const btn = e.target.closest('button[data-act]');
+  if (!btn || btn.disabled) return;
+  const act = btn.dataset.act;
+  if (act === 'clean') {
+    const residualTip = btn.dataset.residualTip || '';
+    const ok = await openModal({
+      title: '清理该位置',
+      body: '将删除该位置的数据库记录、同名歌词与封面，并删除已清空的目录，此操作不可撤销；其它副本与曲目记录保留。' + (residualTip ? ` 检测到残留：${residualTip}。` : ''),
+      confirmText: '清理该位置',
+      danger: true
+    });
+    if (!ok) return;
+    setBtnLoading(btn, '清理中…');
+    try { await postJSON('api/stale/clean', {path: btn.dataset.path}); toast('已清理该位置的数据库记录与残留文件', 'success'); }
+    catch (err) { toast(err.message, 'error'); }
+    finally { clearBtnLoading(btn); await reloadStaleQuietly(); }
+    return;
+  }
+  const keep = act === 'keep';
+  const ok = await openModal({
+    title: keep ? '保留记录' : '仅移除记录',
+    body: keep ? '清除该记录的疑似失效标记，不影响数据库记录与磁盘文件。' : '仅移除该副本的数据库记录，不删除磁盘文件；若这是最后一个副本，将一并清除曲目关联。',
+    confirmText: keep ? '保留' : '移除记录'
+  });
+  if (!ok) return;
+  setBtnLoading(btn, '处理中…');
+  try { await postJSON('api/stale/' + act, {path: btn.dataset.path}); toast(keep ? '已保留该记录' : '已移除数据库记录', 'success'); }
+  catch (err) { toast(err.message, 'error'); }
+  finally { clearBtnLoading(btn); await reloadStaleQuietly(); }
+});
 
 /* ===== 首页统计 ===== */
 function renderDist(el, counts, total, maxRows = 0, emptyHint = '先设置音乐目录并扫描，即可生成分类分布') {
@@ -487,22 +664,23 @@ function renderDist(el, counts, total, maxRows = 0, emptyHint = '先设置音乐
     const pct = total ? Math.round(counts[k]*100/total) : 0;
     const label = esc(codeLabels[k] || k);
     return `<div class="dist-row"><span class="name" title="${label}">${label}</span>
-      <span class="bar"><i style="width:${pct}%;min-width:${pct > 0 ? 2 : 0}px"></i></span><span class="num">${nf.format(counts[k])} · ${pct}%</span></div>`;
+      <span class="bar"><i style="width:${pct}%;min-width:${pct > 0 ? 2 : 0}px"></i></span><span class="num"><span class="count">${nf.format(counts[k])}</span><span class="dot">·</span><span class="pct">${pct}%</span></span></div>`;
   }).join('');
   const more = maxRows > 0 && keys.length > maxRows ? `<div class="dist-more">另有 ${nf.format(keys.length - maxRows)} 项</div>` : '';
   el.innerHTML = keys.length ? rows + more : emptyState('暂无数据', emptyHint);
 }
-function renderHome(trackList, taskList) {
+function renderHome(trackList, taskList, na = false) {
   const reviewed = trackList.filter(t => t.manual_review).length;
   const pending = trackList.filter(t => t.uncertain && !t.manual_review).length;
   const duration = trackList.reduce((s,t) => s + Number(t.duration || 0), 0);
   const failed = taskList.reduce((s,t) => s + Number(t.failed_count || 0), 0);
-  document.getElementById('stTracks').textContent = nf.format(trackList.length);
-  document.getElementById('stReview').textContent = nf.format(pending);
-  document.getElementById('stManual').textContent = nf.format(reviewed);
-  document.getElementById('stDuration').textContent = fmtDuration(duration);
-  document.getElementById('stTasks').textContent = nf.format(taskList.length);
-  document.getElementById('stFailed').textContent = nf.format(failed);
+  // 数据库休眠且无缓存数据（GUI规范 §6.2 v1.99）：统计卡显示 '-'，待连接恢复后返回实际数据
+  document.getElementById('stTracks').textContent = na ? '-' : nf.format(trackList.length);
+  document.getElementById('stReview').textContent = na ? '-' : nf.format(pending);
+  document.getElementById('stManual').textContent = na ? '-' : nf.format(reviewed);
+  document.getElementById('stDuration').textContent = na ? '-' : fmtDuration(duration);
+  document.getElementById('stTasks').textContent = na ? '-' : nf.format(taskList.length);
+  document.getElementById('stFailed').textContent = na ? '-' : nf.format(failed);
   const dist = key => { const m = {}; for (const t of trackList) if (t[key]) m[t[key]] = (m[t[key]] || 0) + 1; return m; };
   renderDist(document.getElementById('distInstrument'), dist('instrument'), trackList.length);
   renderDist(document.getElementById('distMood'), dist('mood'), trackList.length);
@@ -527,11 +705,11 @@ function renderHome(trackList, taskList) {
     otherCard.hidden = true;
     otherEl.innerHTML = '';
   }
-  document.getElementById('distMeta').textContent = trackList.length ? `共 ${nf.format(trackList.length)} 首` : '';
+  document.getElementById('distMeta').textContent = na ? '-' : (trackList.length ? `共 ${nf.format(trackList.length)} 首` : '');
   // Hero：最近任务更新时间 + 状态 chip（复用 /api/tasks，无新增 API）
   const latest = taskList.reduce((m, t) => Math.max(m, Number(t.updated_at || 0)), 0);
   document.getElementById('heroTime').textContent =
-    latest ? '最近更新 ' + new Date(latest * 1000).toLocaleString('zh-CN', {hour12: false}) : '尚未扫描';
+    na ? '数据库休眠中' : (latest ? '最近更新 ' + new Date(latest * 1000).toLocaleString('zh-CN', {hour12: false}) : '尚未扫描');
   const running = taskList.some(t => t.status === 'running');
   const paused = taskList.some(t => t.status === 'paused');
   const failedTask = taskList.some(t => t.status === 'failed');
@@ -553,8 +731,8 @@ function dirName(p) {
   const i = s.lastIndexOf('/');
   return i > 0 ? s.slice(0, i) : s;
 }
-// tagOverrides：按 file_id 缓存服务端校验出的真实标签状态（synced/unsynced/checking），
-// 命中时覆盖原有的时间戳推断逻辑；不存在则回落旧逻辑。
+// tagOverrides：按 file_id 缓存服务端校验出的真实标签状态（synced/unsynced/checking/missing），
+// 命中时覆盖原有的时间戳推断逻辑；不存在则回落旧逻辑。missing 为实时结论，不落库。
 let tagOverrides = {};
 // 标签回写状态：提示数据库识别结果、人工改判与音频文件 Genre 之间的差异
 function tagStateHtml(t) {
@@ -567,6 +745,9 @@ function tagStateHtml(t) {
   }
   if (ov === 'checking') {
     return `<span class="tag-state ts-checking" title="检测到文件变更，正在校验音频文件标签…">${icon('refresh', 11)}</span>`;
+  }
+  if (ov === 'missing') {
+    return `<span class="tag-state ts-missing" title="文件不存在或已被移动，数据库记录仍在">${icon('alert', 11)}</span>`;
   }
   const tagged = Number(t.tagged_at || 0);
   const updated = Number(t.updated_at || 0);
@@ -702,15 +883,50 @@ function renderTracksPage() {
     return `<tr${rowSelCls} data-track-key="${esc(pathKey)}" data-real-path="${esc(t.realPaths[0] || t.paths[0])}">
       <td class="td-name"><b><span class="tname">${esc(baseName(t.paths[0]))}</span>${tagStateHtml(t)}</b>${pathHtml}${moreHtml}</td>
       <td class="nowrap">${typeHtml}</td>
-      <td class="td-tags">${dimTag || '<span class="muted">-</span>'}</td>
+      <td class="td-tags"><span class="tags-clip">${dimTag || '<span class="muted">-</span>'}</span></td>
       <td class="nowrap">${confHtml}</td>
       <td class="nowrap">${status}</td>
       <td class="actions"><div class="acts"><button type="button" class="secondary audition" style="--hop:${hop}s;--nc:${nc};--nc2:${nc2}" data-audition="${esc(t.file_id || t.md5 || '')}" data-kind="${t.file_id ? 'file_id' : 'md5'}" aria-label="试听 ${esc(baseName(t.paths[0]))}">${icon('play', 14)}<span class="notes" aria-hidden="true">${icon('note', 10)}${icon('noteBeam', 12)}${icon('noteFlag', 9)}${icon('noteBeam', 11)}</span><span class="fly f1" aria-hidden="true">${icon('note', 9)}</span><span class="fly f2" aria-hidden="true">${icon('noteBeam', 10)}</span><span class="fly f3" aria-hidden="true">${icon('noteFlag', 8)}</span><span class="fly f4" aria-hidden="true">${icon('note', 10)}</span><span class="fly f5" aria-hidden="true">${icon('noteBeam', 9)}</span><span class="fly f6" aria-hidden="true">${icon('noteFlag', 11)}</span><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span>试听</button><button class="secondary" data-lock="review" data-review="${esc(key)}" data-kind="${kind}">${icon('tag', 14)}改判</button><button class="danger" data-lock="delete" data-del="${esc(key)}" data-kind="${kind}">${icon('trash', 14)}删除</button></div></td></tr>`;
   }).join('') ||
     (allTracks.length ? `<tr><td colspan="6">${emptyState('无匹配曲目', '换个关键词试试')}</td></tr>`
       : `<tr><td colspan="6">${emptyState('暂无曲目', '先设置音乐目录并扫描')}</td></tr>`);
+  fitTagChips(); // 先按实测列宽给标签 chip 限宽（v1.104，可能回收标签列宽度），再据此计算路径行宽度
+  fitPathWidth();
   renderMainPager();
   if (wrap && st) { wrap.scrollTop = st.top; wrap.scrollLeft = st.left; }
+}
+/* 路径行动态宽度（v1.102，v1.106 按行让出同步状态点区域，v1.107 加倍至 44px）：曲目表为自动布局，
+   超长路径会把音乐名称列撑大、后续标签等列挤没。按「表宽 − 其余各列宽 − 名称单元格内边距」测出可用宽，
+   写入每个 .path 的行内 max-width，区间 [220, 600]px（保底 / 上限）；行内名称行带同步状态点的行，
+   路径再让出 44px = 状态点区 22px（16px 点 + 6px 边距）+ 22px 分隔留白——截断省略号不紧贴状态点，
+   两个区域有明显的空白分隔带，便于查看与点按（无状态点的行仍填满）；表格不可测量（页面隐藏、空表）时
+   跳过，沿用 CSS 280px 兜底 */
+function fitPathWidth() {
+  const tbl = document.querySelector('#page-tracks table.tracks-tbl');
+  if (!tbl || !tbl.offsetWidth) return;
+  const cell = tbl.querySelector('tbody tr[data-track-key] > td.td-name');
+  if (!cell) return;
+  let others = 0;
+  for (let i = 1; i < cell.parentElement.children.length; i++) others += cell.parentElement.children[i].offsetWidth;
+  const avail = tbl.offsetWidth - others - (cell.offsetWidth - cell.clientWidth);
+  const w = Math.max(220, Math.min(600, Math.floor(avail)));
+  tbl.querySelectorAll('tbody tr[data-track-key]').forEach(tr => {
+    const rw = w - (tr.querySelector('td.td-name .tag-state') ? 44 : 0); // 状态点区 22px + 分隔留白 22px
+    tr.querySelectorAll('td.td-name .path').forEach(el => { el.style.maxWidth = rw + 'px'; });
+  });
+}
+/* 标签列 chip 两行上限（v1.104）：本列最多 4 枚维度 chip，远低于「超过 10 枚才允许三行」的门槛，
+   故按「单元格内容宽 − 内边距与 chip 间距」的一半给每枚 chip 写入行内 max-width（px，下限 40px），
+   保证每行至少两枚、四枚 chip 恒在两行内，不再出现第三行；窄列时超长标签截断省略 */
+function fitTagChips() {
+  const tbl = document.querySelector('#page-tracks table.tracks-tbl');
+  if (!tbl || !tbl.offsetWidth) return;
+  tbl.querySelectorAll('tbody td.td-tags').forEach(td => {
+    // 紧凑态（v1.105）：内容宽放不下两枚自然宽 chip（4 字标签 chip 自然宽 68px、两枚需内容宽 ≥136px）时缩小字号与内边距，截断更少
+    td.classList.toggle('tag-tight', td.clientWidth - 20 < 136);
+    const cap = Math.max(40, Math.floor((td.clientWidth - 28) / 2)) + 'px'; // 28 = 单元格左右内边距 20 + 行内 chip 间距 8
+    td.querySelectorAll('.tag').forEach(el => { el.style.maxWidth = cap; });
+  });
 }
 function renderMainPager() {
   const el = document.getElementById('tracksPager');
@@ -1854,17 +2070,29 @@ document.getElementById('tracks').addEventListener('click', async e => {
 });
 
 document.getElementById('tracks').addEventListener('dblclick', async e => {
-  // 双击名称区（§6.3 v1.77）：取消挂起的单击选中，文件管理器跳到第一个副本所在文件夹
+  // 双击名称区（§6.3 v1.77 / v1.114）：取消挂起的单击选中；多副本优先跳到真实存在的音频文件所在文件夹
   if (isModalOpen()) return;
   const tdName = e.target.closest('td.td-name');
   if (!tdName || e.target.closest('button')) return;
   clearTimeout(trackClickTimer);
-  const realPath = tdName.closest('tr')?.dataset.realPath;
-  if (!realPath) return;
+  const tr = tdName.closest('tr');
+  const fallbackPath = tr?.dataset.realPath;
+  if (!fallbackPath) return;
   const trim = await trimPromise;
   if (!trim) { toast('仅在 fnOS 桌面内打开本应用时才能跳转文件管理器；可单击路径复制实际路径后自行查看。', 'warn'); return; }
+  let jumpPath = fallbackPath;
+  const key = tr.dataset.trackKey;
+  const track = pageRows.find(t => `${t.md5 ? 'md5:' : 'file_id:'}${t.md5 || t.file_id}` === key);
+  if (track && track.realPaths.length > 1) {
+    // 仅多副本时按需查一次；后端跳过不存在 / 仅剩封面歌词的目录路径，失败则回落第一个副本
+    const ident = track.md5 ? `md5=${encodeURIComponent(track.md5)}` : `file_id=${encodeURIComponent(track.file_id)}`;
+    try {
+      const resp = await getJSON('api/track/jump-path?' + ident);
+      if (resp && resp.path) jumpPath = resp.path;
+    } catch (err) { /* 查询失败保持原跳转行为 */ }
+  }
   try {
-    await trim.openFileManager(dirName(realPath));
+    await trim.openFileManager(dirName(jumpPath));
     toast('已在文件管理器中打开所在文件夹', 'success');
   } catch (err) {
     // 独立浏览器直开时 trim 实例非 null，但宿主桥接不可用（Host bridge 报错），同样按降级提示
@@ -2142,6 +2370,10 @@ document.getElementById('currentTask').addEventListener('click', async e => {
   }
   if (resumeBtn) {
     const id = Number(resumeBtn.dataset.taskResume);
+    if (isQuietNow()) { // v1.109：静默时段内前端直接拦截，不请求后端
+      toast('当前处于静默时段，静默结束后再启动任务', 'warn');
+      return;
+    }
     pendingPauseIds.delete(id);
     setBtnLoading(resumeBtn, '启动中…');
     try {
@@ -2216,8 +2448,30 @@ document.getElementById('startScanBtn').onclick = async () => {
 /* ===== 设置：静默时段 ===== */
 let quietRules = [];      // QuietRule 列表，与后端 quiet_hours JSON 一致
 let quietMode = 'daily';  // 'daily' | 'weekly'
+let effectiveQuietRules = []; // 已保存的静默规则，不受设置页未保存修改影响
 function parseQuiet(json) {
   try { const r = JSON.parse(json || '[]'); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+// 前端静默判定：与后端 quiet.go 的 daily/weekly、跨零点和 24:00 语义一致
+function isQuietNow() {
+  const now = new Date();
+  const cur = now.getHours() * 60 + now.getMinutes(), wd = now.getDay();
+  const toMin = s => {
+    const m = /^(\d{1,2}):(\d{2})$/.exec(String(s || ''));
+    if (!m) return -1;
+    const h = Number(m[1]), min = Number(m[2]);
+    return h <= 24 && min <= 59 ? h * 60 + min : -1;
+  };
+  return effectiveQuietRules.some(r => {
+    const start = toMin(r.start), end = toMin(r.end);
+    if (start < 0 || end < 0) return false;
+    const spans = start >= end && !(start === 0 && end === 1440);
+    if (r.type === 'daily') return spans ? cur >= start || cur < end : cur >= start && cur < end;
+    if (r.type !== 'weekly') return false;
+    const days = Array.isArray(r.weekdays) ? r.weekdays : [];
+    if (spans) return (days.includes(wd) && cur >= start) || (days.includes((wd + 6) % 7) && cur < end);
+    return days.includes(wd) && cur >= start && cur < end;
+  });
 }
 const savebarEl = document.getElementById('savebar');
 function markDirty() {
@@ -2267,6 +2521,7 @@ settingsLockBtn.addEventListener('click', () => {
   settingsLocked = !settingsLocked;
   try { localStorage.setItem('mf-settings-locked', settingsLocked ? '1' : '0'); } catch (e) {}
   if (settingsLocked) clearSettingsLockTimer(); else armSettingsLockTimer(); // 解锁后启动自动锁定计时
+  if (!settingsLocked) fetch('api/settings/backup', {method: 'POST'}).catch(() => {}); // 解锁即请求配置备份，md5 无变化时服务端跳过
   renderSettingsLock();
   toast(settingsLocked ? '已锁定设置，解锁后才能修改' : '已解锁设置', 'success');
 });
@@ -2776,6 +3031,7 @@ async function loadSettings() {
   if (!sched.dirs) sched.dirs = musicDirs.slice(); // 首次默认勾选全部音乐目录
   renderSched();
   quietRules = parseQuiet(s.quiet_hours);
+  effectiveQuietRules = quietRules.map(r => ({...r}));
   quietMode = quietRules[0]?.type === 'weekly' ? 'weekly' : 'daily';
   if (quietMode === 'weekly') weekGrid = gridFromRules(quietRules);
   else quietRules = dedupeDaily(quietRules); // 归一历史遗留的重复按天规则
@@ -2826,6 +3082,7 @@ document.getElementById('lockDelete').addEventListener('change', markDirty);
 document.getElementById('saveSettings').onclick = async () => {
   const btn = document.getElementById('saveSettings');
   const schedCfg = collectSched();
+  const quietCfg = JSON.stringify(collectQuietRules());
   if (schedCfg.enabled) {
     if (!musicDirs.length) { toast('请先在「音乐目录」中添加目录', 'warn'); return; }
     if (!schedCfg.dirs.length) { toast('请至少选择一个定时任务的扫描目标', 'warn'); return; }
@@ -2858,7 +3115,7 @@ document.getElementById('saveSettings').onclick = async () => {
   try {
     const resp = await postJSON('api/settings', {
       wizard_music_dir: musicDirs.join(':'),
-      quiet_hours: JSON.stringify(collectQuietRules()),
+      quiet_hours: quietCfg,
       sync_genre_tag: syncGenre,
       confidence_threshold: (threshold / 100).toFixed(2),
       ...weights,
@@ -2874,6 +3131,7 @@ document.getElementById('saveSettings').onclick = async () => {
       scheduled_scan: JSON.stringify(schedCfg)
     });
     clearDirty();
+    effectiveQuietRules = parseQuiet(quietCfg);
     // 保存后刷新目录显示路径映射（新添加目录的语义化路径由后端返回）
     try { musicDirDisplay = JSON.parse(resp.music_dirs_display || '{}') || {}; } catch { musicDirDisplay = {}; }
     renderMusicDirs();
@@ -2917,7 +3175,7 @@ document.getElementById('pickDirBtn').onclick = async () => {
 /* ===== 数据加载（§7.1：分档轮询、single-flight、签名比对与操作保护） ===== */
 let lastHomeSig = null, lastTableSig = null;
 let latestTableData = null, pollTrackCount = 0, pollTaskActive = false;
-let pollTimer = 0, dataLoadFlight = null, dataLoadQueued = false;
+let pollTimer = 0, dataLoadFlight = null, dataLoadQueued = false, pendingForce = false;
 function hideSkeleton() {
   document.querySelectorAll('.skeleton').forEach(el => el.classList.remove('skeleton'));
 }
@@ -2936,14 +3194,16 @@ function schedulePoll() {
     loadData().catch(() => {});
   }, pollIntervalMs());
 }
-function loadData() {
+function loadData(force) {
   clearTimeout(pollTimer);
   pollTimer = 0;
+  if (force) pendingForce = true; // 休眠恢复的强制实时加载需穿透在途/排队轮询
   if (dataLoadFlight) { dataLoadQueued = true; return dataLoadFlight; }
   dataLoadFlight = (async () => {
     do {
       dataLoadQueued = false;
-      await fetchAndRenderData();
+      await fetchAndRenderData(pendingForce);
+      pendingForce = false;
     } while (dataLoadQueued);
   })().finally(() => {
     dataLoadFlight = null;
@@ -2964,9 +3224,25 @@ function renderLatestTable() {
   countKey = '';
   loadMainPage();
 }
-async function fetchAndRenderData() {
+async function fetchAndRenderData(force) {
+  const qs = force ? '?force=1' : '';
+  if (!force && window.__dbState === 'closed') {
+    // 数据库休眠（GUI规范 §6.2 v1.99）：首页轮询只读服务端快照，不触碰数据库、
+    // 不唤醒磁盘；无缓存数据时统计卡显示 '-'；曲目表不重建、标签校验不触发。
+    const [tracks, tasks] = await Promise.all([
+      getJSON('api/tracks' + qs), getJSON('api/tasks' + qs)
+    ]);
+    const trackList = tracks || [], taskList = tasks || [];
+    const homeSig = JSON.stringify([trackList, taskList]);
+    if (homeSig !== lastHomeSig) {
+      renderHome(trackList, taskList, !trackList.length && !taskList.length);
+      lastHomeSig = homeSig;
+    }
+    hideSkeleton();
+    return;
+  }
   const [tracks, files, tasks, current] = await Promise.all([
-    getJSON('api/tracks'), getJSON('api/files'), getJSON('api/tasks'), getJSON('api/tasks/current')
+    getJSON('api/tracks' + qs), getJSON('api/files' + qs), getJSON('api/tasks' + qs), getJSON('api/tasks/current' + qs)
   ]);
   const trackList = tracks || [], fileList = files || [], taskList = tasks || [], currentTask = current || {};
   pollTrackCount = trackList.length;
@@ -2980,7 +3256,7 @@ async function fetchAndRenderData() {
   hideSkeleton();
   verifyCurrentPage(); // 曲目页可见时按需校验当前页真实标签状态
 }
-document.getElementById('refreshBtn').onclick = () => loadData().catch(e => toast(e.message, 'error'));
+document.getElementById('refreshBtn').onclick = () => loadData(true).catch(e => toast(e.message, 'error'));
 let mainResizeTimer = 0;
 window.addEventListener('resize', () => {
   clearTimeout(mainResizeTimer);
